@@ -346,7 +346,7 @@ class CamerasDashboardCard extends HTMLElement {
     if (playerRoot) {
       playerRoot.querySelectorAll('video').forEach((v) => {
         try {
-          v.pause?.();
+          v.releaseClip?.(); v.pause?.();
           v.removeAttribute?.('src');
           v.load?.();
         } catch (_) {}
@@ -1116,7 +1116,7 @@ class CamerasDashboardCard extends HTMLElement {
 
     playerRoot.querySelectorAll('video').forEach((v) => {
       try {
-        v.pause?.();
+        v.releaseClip?.(); v.pause?.();
         v.removeAttribute?.('src');
         v.load?.();
       } catch (_) {}
@@ -1189,14 +1189,51 @@ class CamerasDashboardCard extends HTMLElement {
       const supportsNativeHls = Boolean(
         video.canPlayType && video.canPlayType('application/vnd.apple.mpegurl')
       );
-      video.src = supportsNativeHls ? hlsUrl : mp4Url;
+      // HA may return HTTP 200 for a Range request. Chrome then reports
+      // a zero-length seekable window. A local object URL supports seeking.
+      const controller = new AbortController();
+      let objectUrl;
+      video.releaseClip = () => {
+        controller.abort();
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+      };
+      const loadMp4 = async () => {
+        const signal = controller.signal;
+        video.setAttribute('aria-busy', 'true');
+        try {
+          const response = await fetch(mp4Url, { signal });
+          if (!response.ok) throw Error('Clip unavailable');
+          const reader = response.body.getReader();
+          const chunks = [];
+          let bytes = 0;
+          while (!signal.aborted) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            bytes += value.byteLength;
+            if (bytes > 64 * 1024 * 1024) {
+              await reader.cancel();
+              if (!signal.aborted) video.src = mp4Url;
+              return;
+            }
+            chunks.push(value);
+          }
+          if (signal.aborted) return;
+          objectUrl = URL.createObjectURL(new Blob(chunks, { type: 'video/mp4' }));
+          video.src = objectUrl;
+        } catch {
+          if (!signal.aborted) video.src = mp4Url;
+        } finally {
+          video.removeAttribute('aria-busy');
+        }
+      };
+      if (supportsNativeHls) video.src = hlsUrl;
+      else loadMp4();
 
       let triedFallback = false;
       video.addEventListener('error', () => {
         if (!triedFallback && video.src.includes('master.m3u8')) {
           triedFallback = true;
-          video.src = mp4Url;
-          video.load?.();
+          loadMp4();
           return;
         }
         controls.hidden = true;
