@@ -1,0 +1,1154 @@
+// Custom Home Assistant Lovelace card for Frigate cameras & recorded events.
+// Clean Wyze/Ring-style Live + Events browser backed by Frigate's HA WebSocket API
+// (`frigate/events/get`, `frigate/event/retain`) and notification HTTP proxy endpoints.
+// Works locally and remotely via Nabu Casa using Home Assistant's own auth session.
+//
+// Deployed to /config/www/cameras-dashboard-card.js via ./deploy.sh and registered as
+// /local/cameras-dashboard-card.js?v=N (bump N in HA Dashboard Resources after edits).
+
+const DEFAULT_CAMERAS = [
+  { id: 'driveway_cam', entity: 'camera.driveway_cam', name: 'Driveway' },
+  { id: 'front_yard_cam', entity: 'camera.front_yard_cam', name: 'Front Yard' },
+  { id: 'backyard_cam', entity: 'camera.backyard_cam', name: 'Backyard' },
+  { id: 'backyard_cam_2', entity: 'camera.backyard_cam_2', name: 'Backyard 2' },
+  { id: 'liams_room', entity: 'camera.liams_room', name: "Liam's Room" },
+];
+
+const LABEL_OPTIONS = [
+  { id: 'all', name: 'All' },
+  { id: 'person', name: 'Person' },
+  { id: 'car', name: 'Car' },
+  { id: 'dog', name: 'Dog' },
+  { id: 'cat', name: 'Cat' },
+];
+
+const RANGE_OPTIONS = [
+  { id: 'today', name: 'Today' },
+  { id: '7d', name: '7 Days' },
+  { id: 'all', name: 'All (14d)' },
+  { id: 'saved', name: '★ Saved' },
+];
+
+const esc = (s) =>
+  String(s ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[c]));
+
+const titleCase = (s) =>
+  String(s || 'Event')
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (m) => m.toUpperCase());
+
+function formatDuration(start, end) {
+  if (!end || end <= start) return 'In progress';
+  const total = Math.max(1, Math.round(end - start));
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatTimeShort(ts) {
+  if (!ts) return '';
+  return new Date(ts * 1000).toLocaleTimeString([], {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+function formatRelative(ts) {
+  if (!ts) return '';
+  const diffSec = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+  if (diffSec < 45) return 'just now';
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ago`;
+}
+
+function dayGroupLabel(ts) {
+  const d = new Date(ts * 1000);
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diffDays = Math.round((startOfToday - startOfDay) / 86400000);
+  if (diffDays === 0) return 'Today';
+  if (diffDays === 1) return 'Yesterday';
+  return d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+}
+
+function dayKey(ts) {
+  const d = new Date(ts * 1000);
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+}
+
+function startOfTodayEpoch() {
+  const now = new Date();
+  return Math.floor(new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000);
+}
+
+class CamerasDashboardCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: 'open' });
+    this._tab = 'live';
+    this._camFilter = 'all';
+    this._labelFilter = 'all';
+    this._rangeFilter = '7d';
+    this._events = [];
+    this._lastByCamera = {};
+    this._loading = false;
+    this._error = '';
+    this._modalEventId = null;
+    this._modalMode = 'video'; // 'video' | 'snapshot'
+    this._liveCamId = null;
+    this._snapshotTick = Date.now();
+    this._lastStateKey = '';
+    this._initialLoaded = false;
+    this._onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        if (this._modalEventId || this._liveCamId) {
+          this._closeModals();
+        }
+      } else if (this._modalEventId && e.key === 'ArrowLeft') {
+        this._stepModal(-1);
+      } else if (this._modalEventId && e.key === 'ArrowRight') {
+        this._stepModal(1);
+      }
+    };
+  }
+
+  setConfig(config) {
+    this.config = {
+      instance_id: 'frigate',
+      alerts_entity: 'input_boolean.camera_alerts',
+      cameras: DEFAULT_CAMERAS,
+      ...config,
+    };
+    this._camMap = Object.fromEntries(this.config.cameras.map((c) => [c.id, c]));
+    this._renderAll();
+  }
+
+  getCardSize() {
+    return 10;
+  }
+
+  connectedCallback() {
+    document.addEventListener('keydown', this._onKeyDown);
+    this._tickTimer = window.setInterval(() => {
+      if (this._tab === 'live' && !this._liveCamId && !this._modalEventId && !document.hidden) {
+        this._snapshotTick = Date.now();
+        this._refreshLiveThumbnails();
+      }
+    }, 4000);
+  }
+
+  disconnectedCallback() {
+    document.removeEventListener('keydown', this._onKeyDown);
+    if (this._tickTimer) {
+      clearInterval(this._tickTimer);
+      this._tickTimer = null;
+    }
+  }
+
+  set hass(hass) {
+    const first = !this._hass;
+    this._hass = hass;
+    if (!this.config) return;
+
+    const trackedIds = [
+      this.config.alerts_entity,
+      ...this.config.cameras.map((c) => c.entity),
+    ].filter(Boolean);
+    const key = trackedIds
+      .map((id) => {
+        const st = hass.states[id];
+        return st ? `${st.state}:${st.last_updated}` : 'missing';
+      })
+      .join('|');
+
+    if (first && !this._initialLoaded) {
+      this._initialLoaded = true;
+      this._fetchEvents();
+    }
+
+    if (key !== this._lastStateKey) {
+      this._lastStateKey = key;
+      this._updateHeaderAndLive();
+    }
+  }
+
+  _cameraName(camId) {
+    return this._camMap?.[camId]?.name || titleCase(camId);
+  }
+
+  _alertsOn() {
+    const id = this.config?.alerts_entity;
+    return Boolean(id && this._hass?.states?.[id]?.state === 'on');
+  }
+
+  async _fetchEvents() {
+    if (!this._hass || !this.config) return;
+    this._loading = true;
+    this._error = '';
+    this._renderMain();
+
+    const msg = {
+      type: 'frigate/events/get',
+      instance_id: this.config.instance_id,
+      limit: 80,
+    };
+
+    if (this._camFilter !== 'all') {
+      msg.cameras = [this._camFilter];
+    }
+    if (this._labelFilter !== 'all') {
+      msg.labels = [this._labelFilter];
+    }
+    if (this._rangeFilter === 'today') {
+      msg.after = startOfTodayEpoch();
+    } else if (this._rangeFilter === '7d') {
+      msg.after = Math.floor(Date.now() / 1000) - 7 * 86400;
+    } else if (this._rangeFilter === 'saved') {
+      msg.favorites = true;
+    }
+
+    try {
+      const res = await this._hass.callWS(msg);
+      const list = typeof res === 'string' ? JSON.parse(res) : Array.isArray(res) ? res : [];
+      this._events = list;
+
+      // Keep "last event per camera" updated whenever querying across all cameras/labels
+      if (this._camFilter === 'all' && this._labelFilter === 'all' && this._rangeFilter !== 'saved') {
+        const latest = {};
+        for (const ev of list) {
+          if (!latest[ev.camera] || ev.start_time > latest[ev.camera].start_time) {
+            latest[ev.camera] = ev;
+          }
+        }
+        this._lastByCamera = latest;
+        this._updateLiveLastLabels();
+      }
+    } catch (err) {
+      this._error = err?.message || 'Could not load recorded events from Frigate.';
+    } finally {
+      this._loading = false;
+      this._updateTabCounts();
+      this._renderMain();
+    }
+  }
+
+  async _toggleRetain(eventId) {
+    const idx = this._events.findIndex((e) => e.id === eventId);
+    if (idx === -1 || !this._hass) return;
+    const ev = this._events[idx];
+    const nextRetain = !ev.retain_indefinitely;
+
+    try {
+      await this._hass.callWS({
+        type: 'frigate/event/retain',
+        instance_id: this.config.instance_id,
+        event_id: eventId,
+        retain: nextRetain,
+      });
+      this._events[idx] = { ...ev, retain_indefinitely: nextRetain };
+      if (this._rangeFilter === 'saved' && !nextRetain) {
+        this._events = this._events.filter((e) => e.id !== eventId);
+        if (this._modalEventId === eventId) {
+          this._modalEventId = null;
+        }
+      }
+      this._renderMain();
+      if (this._modalEventId) {
+        this._renderEventModal();
+      }
+    } catch (err) {
+      this._error = err?.message || 'Failed to update saved state.';
+      this._renderMain();
+    }
+  }
+
+  _toggleAlerts() {
+    const id = this.config?.alerts_entity;
+    if (!id || !this._hass) return;
+    this._hass.callService('input_boolean', 'toggle', { entity_id: id });
+  }
+
+  _switchTab(tab) {
+    if (this._tab === tab) return;
+    this._tab = tab;
+    this._updateTabButtons();
+    this._renderMain();
+  }
+
+  _openCameraEvents(camId) {
+    this._camFilter = camId;
+    this._tab = 'events';
+    this._updateTabButtons();
+    this._fetchEvents();
+  }
+
+  _openEventModal(eventId) {
+    const ev = this._events.find((e) => e.id === eventId);
+    if (!ev) return;
+    this._modalEventId = eventId;
+    this._modalMode = ev.has_clip === false ? 'snapshot' : 'video';
+    this._renderEventModal();
+  }
+
+  _openLiveModal(camId) {
+    this._liveCamId = camId;
+    this._renderLiveModal();
+  }
+
+  _closeModals() {
+    this._modalEventId = null;
+    this._liveCamId = null;
+    const modalRoot = this.shadowRoot.getElementById('modal-root');
+    if (modalRoot) modalRoot.innerHTML = '';
+  }
+
+  _stepModal(delta) {
+    const idx = this._events.findIndex((e) => e.id === this._modalEventId);
+    if (idx === -1) return;
+    const next = this._events[idx + delta];
+    if (!next) return;
+    this._modalEventId = next.id;
+    this._modalMode = next.has_clip === false ? 'snapshot' : 'video';
+    this._renderEventModal();
+  }
+
+  _renderAll() {
+    if (!this.shadowRoot) return;
+    this.shadowRoot.innerHTML = `
+      <style>
+        :host {
+          display: block;
+          width: 100%;
+          box-sizing: border-box;
+          color: var(--primary-text-color);
+          font-family: var(--paper-font-body1_-_font-family, inherit);
+        }
+        * { box-sizing: border-box; }
+        .wrap {
+          max-width: 1280px;
+          margin: 0 auto;
+          padding: 12px 14px 36px;
+        }
+        .topbar {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          margin-bottom: 14px;
+          padding: 10px 14px;
+          background: var(--card-background-color, #1e1e1e);
+          border: 1px solid var(--divider-color, rgba(255,255,255,0.1));
+          border-radius: var(--ha-card-border-radius, 14px);
+        }
+        .brand {
+          display: flex;
+          align-items: center;
+          gap: 12px;
+          flex-wrap: wrap;
+        }
+        .title {
+          font-size: 1.15rem;
+          font-weight: 600;
+          letter-spacing: -0.01em;
+        }
+        .tabs {
+          display: inline-flex;
+          background: var(--secondary-background-color, rgba(127,127,127,0.14));
+          padding: 3px;
+          border-radius: 10px;
+          gap: 2px;
+        }
+        .tab-btn {
+          border: 0;
+          background: transparent;
+          color: var(--secondary-text-color);
+          font: inherit;
+          font-size: 0.9rem;
+          font-weight: 600;
+          padding: 6px 14px;
+          border-radius: 8px;
+          cursor: pointer;
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          transition: background 0.15s ease, color 0.15s ease;
+        }
+        .tab-btn.active {
+          background: var(--primary-color);
+          color: var(--text-primary-color, #fff);
+        }
+        .count-badge {
+          font-size: 0.75rem;
+          padding: 1px 7px;
+          border-radius: 999px;
+          background: rgba(0, 0, 0, 0.22);
+        }
+        .actions {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+        }
+        .pill-btn {
+          border: 1px solid var(--divider-color, rgba(255,255,255,0.15));
+          background: var(--secondary-background-color, rgba(127,127,127,0.12));
+          color: var(--primary-text-color);
+          font: inherit;
+          font-size: 0.85rem;
+          font-weight: 500;
+          padding: 7px 12px;
+          border-radius: 999px;
+          cursor: pointer;
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          transition: opacity 0.15s ease, background 0.15s ease;
+        }
+        .pill-btn:hover { opacity: 0.9; }
+        .pill-btn.alerts-on {
+          background: rgba(46, 160, 67, 0.18);
+          border-color: rgba(46, 160, 67, 0.45);
+          color: #4ade80;
+        }
+        .pill-btn.alerts-off {
+          color: var(--secondary-text-color);
+        }
+        .dot {
+          width: 8px;
+          height: 8px;
+          border-radius: 50%;
+          background: currentColor;
+        }
+        .cam-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+          gap: 14px;
+        }
+        .cam-card {
+          background: var(--card-background-color, #1e1e1e);
+          border: 1px solid var(--divider-color, rgba(255,255,255,0.1));
+          border-radius: var(--ha-card-border-radius, 14px);
+          overflow: hidden;
+          display: flex;
+          flex-direction: column;
+        }
+        .thumb-wrap {
+          position: relative;
+          width: 100%;
+          aspect-ratio: 16 / 9;
+          background: #0d1117;
+          overflow: hidden;
+          cursor: pointer;
+        }
+        .thumb-wrap img {
+          width: 100%;
+          height: 100%;
+          object-fit: cover;
+          display: block;
+        }
+        .thumb-fallback {
+          position: absolute;
+          inset: 0;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          color: #8b949e;
+          font-size: 0.85rem;
+          background: #0d1117;
+        }
+        .status-chip {
+          position: absolute;
+          top: 10px;
+          left: 10px;
+          padding: 3px 9px;
+          border-radius: 999px;
+          font-size: 0.74rem;
+          font-weight: 600;
+          background: rgba(15, 23, 42, 0.75);
+          color: #e2e8f0;
+          backdrop-filter: blur(6px);
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+        }
+        .status-chip.live {
+          color: #4ade80;
+        }
+        .cam-body {
+          padding: 12px 14px;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+        }
+        .cam-title {
+          font-size: 1rem;
+          font-weight: 600;
+          margin-bottom: 2px;
+        }
+        .cam-sub {
+          font-size: 0.8rem;
+          color: var(--secondary-text-color);
+        }
+        .cam-btns {
+          display: flex;
+          gap: 6px;
+          flex-shrink: 0;
+        }
+        .btn {
+          border: 1px solid var(--divider-color, rgba(255,255,255,0.14));
+          background: var(--secondary-background-color, rgba(127,127,127,0.14));
+          color: var(--primary-text-color);
+          font: inherit;
+          font-size: 0.82rem;
+          font-weight: 600;
+          padding: 6px 11px;
+          border-radius: 9px;
+          cursor: pointer;
+          text-decoration: none;
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+        }
+        .btn.primary {
+          background: var(--primary-color);
+          border-color: transparent;
+          color: var(--text-primary-color, #fff);
+        }
+        .filters {
+          background: var(--card-background-color, #1e1e1e);
+          border: 1px solid var(--divider-color, rgba(255,255,255,0.1));
+          border-radius: var(--ha-card-border-radius, 14px);
+          padding: 10px 14px;
+          margin-bottom: 16px;
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+        }
+        .filter-row {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .filter-label {
+          font-size: 0.78rem;
+          font-weight: 600;
+          color: var(--secondary-text-color);
+          width: 58px;
+          flex-shrink: 0;
+        }
+        .chip {
+          border: 1px solid var(--divider-color, rgba(255,255,255,0.12));
+          background: transparent;
+          color: var(--primary-text-color);
+          font: inherit;
+          font-size: 0.82rem;
+          font-weight: 500;
+          padding: 5px 11px;
+          border-radius: 999px;
+          cursor: pointer;
+        }
+        .chip.selected {
+          background: var(--primary-color);
+          border-color: transparent;
+          color: var(--text-primary-color, #fff);
+          font-weight: 600;
+        }
+        .day-heading {
+          font-size: 0.92rem;
+          font-weight: 700;
+          color: var(--secondary-text-color);
+          margin: 16px 2px 10px;
+          text-transform: uppercase;
+          letter-spacing: 0.04em;
+        }
+        .events-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+          gap: 12px;
+        }
+        .ev-card {
+          background: var(--card-background-color, #1e1e1e);
+          border: 1px solid var(--divider-color, rgba(255,255,255,0.1));
+          border-radius: var(--ha-card-border-radius, 12px);
+          overflow: hidden;
+          cursor: pointer;
+          transition: transform 0.12s ease, border-color 0.12s ease;
+        }
+        .ev-card:hover {
+          transform: translateY(-1px);
+          border-color: var(--primary-color);
+        }
+        .obj-badge {
+          position: absolute;
+          top: 8px;
+          left: 8px;
+          padding: 3px 9px;
+          border-radius: 999px;
+          font-size: 0.75rem;
+          font-weight: 700;
+          background: rgba(15, 23, 42, 0.8);
+          color: #f8fafc;
+          backdrop-filter: blur(4px);
+        }
+        .obj-badge.person { background: rgba(37, 99, 235, 0.88); }
+        .obj-badge.car { background: rgba(13, 148, 136, 0.88); }
+        .star-btn {
+          position: absolute;
+          top: 8px;
+          right: 8px;
+          width: 30px;
+          height: 30px;
+          border-radius: 50%;
+          border: 0;
+          background: rgba(15, 23, 42, 0.75);
+          color: #cbd5e1;
+          font-size: 1rem;
+          line-height: 1;
+          cursor: pointer;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+        }
+        .star-btn.saved {
+          color: #fbbf24;
+          background: rgba(15, 23, 42, 0.9);
+        }
+        .dur-badge {
+          position: absolute;
+          bottom: 8px;
+          right: 8px;
+          padding: 2px 7px;
+          border-radius: 6px;
+          font-size: 0.74rem;
+          font-weight: 600;
+          background: rgba(0, 0, 0, 0.75);
+          color: #fff;
+        }
+        .ev-foot {
+          padding: 9px 11px;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          font-size: 0.84rem;
+        }
+        .ev-cam {
+          font-weight: 600;
+        }
+        .ev-time {
+          color: var(--secondary-text-color);
+          font-size: 0.8rem;
+        }
+        .empty {
+          padding: 40px 20px;
+          text-align: center;
+          color: var(--secondary-text-color);
+          background: var(--card-background-color, #1e1e1e);
+          border: 1px solid var(--divider-color, rgba(255,255,255,0.1));
+          border-radius: var(--ha-card-border-radius, 14px);
+        }
+        .error-box {
+          padding: 14px 16px;
+          border-radius: 12px;
+          background: rgba(239, 68, 68, 0.14);
+          border: 1px solid rgba(239, 68, 68, 0.4);
+          color: #fca5a5;
+          margin-bottom: 14px;
+        }
+        .modal-backdrop {
+          position: fixed;
+          inset: 0;
+          z-index: 9999;
+          background: rgba(0, 0, 0, 0.82);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 14px;
+        }
+        .modal {
+          width: 100%;
+          max-width: 920px;
+          max-height: 92vh;
+          background: var(--card-background-color, #18181b);
+          color: var(--primary-text-color);
+          border: 1px solid var(--divider-color, rgba(255,255,255,0.16));
+          border-radius: 16px;
+          overflow: hidden;
+          display: flex;
+          flex-direction: column;
+        }
+        .modal-head {
+          padding: 11px 14px;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          border-bottom: 1px solid var(--divider-color, rgba(255,255,255,0.1));
+        }
+        .modal-title {
+          font-weight: 600;
+          font-size: 0.98rem;
+        }
+        .modal-sub {
+          font-size: 0.8rem;
+          color: var(--secondary-text-color);
+        }
+        .modal-media {
+          background: #000;
+          width: 100%;
+          aspect-ratio: 16 / 9;
+          max-height: 66vh;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          overflow: hidden;
+        }
+        .modal-media video,
+        .modal-media img,
+        .modal-media ha-camera-stream {
+          width: 100%;
+          height: 100%;
+          object-fit: contain;
+          display: block;
+        }
+        .modal-bar {
+          padding: 10px 14px;
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          border-top: 1px solid var(--divider-color, rgba(255,255,255,0.1));
+        }
+        .modal-group {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 8px;
+          align-items: center;
+        }
+        @media (max-width: 600px) {
+          .wrap { padding: 8px 8px 28px; }
+          .cam-grid { grid-template-columns: 1fr; }
+          .events-grid { grid-template-columns: 1fr; }
+          .filter-label { width: auto; min-width: 48px; }
+        }
+      </style>
+      <div class="wrap">
+        <div class="topbar">
+          <div class="brand">
+            <div class="title">Cameras</div>
+            <div class="tabs">
+              <button class="tab-btn active" id="tab-live">Live</button>
+              <button class="tab-btn" id="tab-events">Events <span class="count-badge" id="events-count">0</span></button>
+            </div>
+          </div>
+          <div class="actions">
+            <button class="pill-btn alerts-on" id="alerts-btn"><span class="dot"></span><span id="alerts-text">Alerts On</span></button>
+            <button class="pill-btn" id="refresh-btn" title="Refresh events">↻ Refresh</button>
+          </div>
+        </div>
+        <div id="main"></div>
+      </div>
+      <div id="modal-root"></div>
+    `;
+
+    this.shadowRoot.getElementById('tab-live').addEventListener('click', () => this._switchTab('live'));
+    this.shadowRoot.getElementById('tab-events').addEventListener('click', () => this._switchTab('events'));
+    this.shadowRoot.getElementById('alerts-btn').addEventListener('click', () => this._toggleAlerts());
+    this.shadowRoot.getElementById('refresh-btn').addEventListener('click', () => {
+      this._snapshotTick = Date.now();
+      this._fetchEvents();
+      if (this._tab === 'live') this._refreshLiveThumbnails();
+    });
+
+    this._updateTabButtons();
+    this._updateHeaderAndLive();
+    this._renderMain();
+  }
+
+  _updateTabButtons() {
+    const liveBtn = this.shadowRoot?.getElementById('tab-live');
+    const evBtn = this.shadowRoot?.getElementById('tab-events');
+    if (!liveBtn || !evBtn) return;
+    liveBtn.classList.toggle('active', this._tab === 'live');
+    evBtn.classList.toggle('active', this._tab === 'events');
+  }
+
+  _updateTabCounts() {
+    const badge = this.shadowRoot?.getElementById('events-count');
+    if (badge) badge.textContent = String(this._events.length);
+  }
+
+  _updateHeaderAndLive() {
+    const btn = this.shadowRoot?.getElementById('alerts-btn');
+    const txt = this.shadowRoot?.getElementById('alerts-text');
+    if (btn && txt) {
+      const on = this._alertsOn();
+      btn.classList.toggle('alerts-on', on);
+      btn.classList.toggle('alerts-off', !on);
+      txt.textContent = on ? 'Alerts On' : 'Alerts Off';
+    }
+    if (this._tab === 'live') {
+      this._renderLiveCardsState();
+    }
+  }
+
+  _renderLiveCardsState() {
+    if (!this._hass || !this.config) return;
+    for (const cam of this.config.cameras) {
+      const chip = this.shadowRoot?.getElementById(`status-${cam.id}`);
+      if (!chip) continue;
+      const st = this._hass.states[cam.entity];
+      const online = st && st.state !== 'unavailable' && st.state !== 'unknown';
+      chip.className = `status-chip ${online ? 'live' : ''}`;
+      chip.innerHTML = `<span class="dot"></span>${online ? 'Live' : 'Off / Idle'}`;
+    }
+  }
+
+  _updateLiveLastLabels() {
+    if (!this.config) return;
+    for (const cam of this.config.cameras) {
+      const el = this.shadowRoot?.getElementById(`last-${cam.id}`);
+      if (!el) continue;
+      const ev = this._lastByCamera[cam.id];
+      el.textContent = ev
+        ? `Last: ${titleCase(ev.label)} · ${formatRelative(ev.start_time)}`
+        : 'No recent events';
+    }
+  }
+
+  _refreshLiveThumbnails() {
+    if (!this._hass || !this.config) return;
+    for (const cam of this.config.cameras) {
+      const img = this.shadowRoot?.getElementById(`img-${cam.id}`);
+      const st = this._hass.states[cam.entity];
+      const pic = st?.attributes?.entity_picture;
+      if (img && pic) {
+        const sep = pic.includes('?') ? '&' : '?';
+        img.src = `${pic}${sep}_t=${this._snapshotTick}`;
+      }
+    }
+  }
+
+  _renderMain() {
+    const main = this.shadowRoot?.getElementById('main');
+    if (!main || !this.config) return;
+
+    if (this._tab === 'live') {
+      this._renderLiveView(main);
+    } else {
+      this._renderEventsView(main);
+    }
+  }
+
+  _renderLiveView(main) {
+    const cardsHtml = this.config.cameras
+      .map((cam) => {
+        const st = this._hass?.states?.[cam.entity];
+        const online = st && st.state !== 'unavailable' && st.state !== 'unknown';
+        const pic = st?.attributes?.entity_picture;
+        const src = pic ? `${pic}${pic.includes('?') ? '&' : '?'}_t=${this._snapshotTick}` : '';
+        const lastEv = this._lastByCamera[cam.id];
+        const lastText = lastEv
+          ? `Last: ${titleCase(lastEv.label)} · ${formatRelative(lastEv.start_time)}`
+          : 'No recent events';
+
+        return `
+          <div class="cam-card">
+            <div class="thumb-wrap" data-live-cam="${esc(cam.id)}">
+              ${src ? `<img id="img-${esc(cam.id)}" src="${esc(src)}" alt="${esc(cam.name)}" />` : `<div class="thumb-fallback">Camera offline</div>`}
+              <div class="status-chip ${online ? 'live' : ''}" id="status-${esc(cam.id)}">
+                <span class="dot"></span>${online ? 'Live' : 'Off / Idle'}
+              </div>
+            </div>
+            <div class="cam-body">
+              <div>
+                <div class="cam-title">${esc(cam.name)}</div>
+                <div class="cam-sub" id="last-${esc(cam.id)}">${esc(lastText)}</div>
+              </div>
+              <div class="cam-btns">
+                <button class="btn primary" data-live-cam="${esc(cam.id)}">Watch Live</button>
+                <button class="btn" data-events-cam="${esc(cam.id)}">Events</button>
+              </div>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+
+    main.innerHTML = `<div class="cam-grid">${cardsHtml}</div>`;
+
+    main.querySelectorAll('[data-live-cam]').forEach((el) => {
+      el.addEventListener('click', () => this._openLiveModal(el.dataset.liveCam));
+    });
+    main.querySelectorAll('[data-events-cam]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._openCameraEvents(el.dataset.eventsCam);
+      });
+    });
+  }
+
+  _renderEventsView(main) {
+    const camChips = [{ id: 'all', name: 'All' }, ...this.config.cameras]
+      .map(
+        (c) =>
+          `<button class="chip ${this._camFilter === c.id ? 'selected' : ''}" data-filter-cam="${esc(c.id)}">${esc(c.name)}</button>`
+      )
+      .join('');
+
+    const labelChips = LABEL_OPTIONS.map(
+      (l) =>
+        `<button class="chip ${this._labelFilter === l.id ? 'selected' : ''}" data-filter-label="${esc(l.id)}">${esc(l.name)}</button>`
+    ).join('');
+
+    const rangeChips = RANGE_OPTIONS.map(
+      (r) =>
+        `<button class="chip ${this._rangeFilter === r.id ? 'selected' : ''}" data-filter-range="${esc(r.id)}">${esc(r.name)}</button>`
+    ).join('');
+
+    let bodyHtml = '';
+    if (this._error) {
+      bodyHtml += `<div class="error-box">${esc(this._error)}</div>`;
+    }
+
+    if (this._loading && this._events.length === 0) {
+      bodyHtml += `<div class="empty">Loading recorded events…</div>`;
+    } else if (this._events.length === 0) {
+      bodyHtml += `<div class="empty">No recorded events match these filters.</div>`;
+    } else {
+      const groups = [];
+      let currentKey = '';
+      for (const ev of this._events) {
+        const k = dayKey(ev.start_time);
+        if (k !== currentKey) {
+          currentKey = k;
+          groups.push({ title: dayGroupLabel(ev.start_time), items: [] });
+        }
+        groups[groups.length - 1].items.push(ev);
+      }
+
+      bodyHtml += groups
+        .map((g) => {
+          const cards = g.items
+            .map((ev) => {
+              const label = titleCase(ev.label);
+              const badgeCls =
+                ev.label === 'person' ? 'person' : ev.label === 'car' ? 'car' : '';
+              const snap = `/api/frigate/notifications/${encodeURIComponent(ev.id)}/snapshot.jpg?bbox=1`;
+              const thumb = `/api/frigate/notifications/${encodeURIComponent(ev.id)}/thumbnail.jpg`;
+              const saved = Boolean(ev.retain_indefinitely);
+              return `
+                <div class="ev-card" data-ev-id="${esc(ev.id)}">
+                  <div class="thumb-wrap">
+                    <img src="${esc(snap)}" alt="${esc(label)}" loading="lazy"
+                      onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='${esc(thumb)}';}else{this.style.display='none';}" />
+                    <span class="obj-badge ${badgeCls}">${esc(label)}</span>
+                    <button class="star-btn ${saved ? 'saved' : ''}" data-star-id="${esc(ev.id)}" title="${saved ? 'Remove from Saved' : 'Save Forever'}">
+                      ${saved ? '★' : '☆'}
+                    </button>
+                    <span class="dur-badge">${esc(formatDuration(ev.start_time, ev.end_time))}</span>
+                  </div>
+                  <div class="ev-foot">
+                    <span class="ev-cam">${esc(this._cameraName(ev.camera))}</span>
+                    <span class="ev-time">${esc(formatTimeShort(ev.start_time))} · ${esc(formatRelative(ev.start_time))}</span>
+                  </div>
+                </div>
+              `;
+            })
+            .join('');
+          return `<div class="day-heading">${esc(g.title)}</div><div class="events-grid">${cards}</div>`;
+        })
+        .join('');
+    }
+
+    main.innerHTML = `
+      <div class="filters">
+        <div class="filter-row"><span class="filter-label">Camera</span>${camChips}</div>
+        <div class="filter-row"><span class="filter-label">Type</span>${labelChips}</div>
+        <div class="filter-row"><span class="filter-label">Range</span>${rangeChips}</div>
+      </div>
+      ${bodyHtml}
+    `;
+
+    main.querySelectorAll('[data-filter-cam]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this._camFilter = btn.dataset.filterCam;
+        this._fetchEvents();
+      });
+    });
+    main.querySelectorAll('[data-filter-label]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this._labelFilter = btn.dataset.filterLabel;
+        this._fetchEvents();
+      });
+    });
+    main.querySelectorAll('[data-filter-range]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this._rangeFilter = btn.dataset.filterRange;
+        this._fetchEvents();
+      });
+    });
+    main.querySelectorAll('[data-star-id]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._toggleRetain(btn.dataset.starId);
+      });
+    });
+    main.querySelectorAll('[data-ev-id]').forEach((card) => {
+      card.addEventListener('click', () => this._openEventModal(card.dataset.evId));
+    });
+  }
+
+  _renderEventModal() {
+    const modalRoot = this.shadowRoot?.getElementById('modal-root');
+    const idx = this._events.findIndex((e) => e.id === this._modalEventId);
+    if (!modalRoot || idx === -1) return;
+    const ev = this._events[idx];
+    const camName = this._cameraName(ev.camera);
+    const label = titleCase(ev.label);
+    const when = new Date(ev.start_time * 1000).toLocaleString([], {
+      weekday: 'short',
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+    const clipUrl = `/api/frigate/notifications/${encodeURIComponent(ev.id)}/clip.mp4`;
+    const snapUrl = `/api/frigate/notifications/${encodeURIComponent(ev.id)}/snapshot.jpg?bbox=1`;
+    const saved = Boolean(ev.retain_indefinitely);
+    const hasPrev = idx > 0;
+    const hasNext = idx < this._events.length - 1;
+
+    const mediaHtml =
+      this._modalMode === 'video' && ev.has_clip !== false
+        ? `<video controls autoplay playsinline poster="${esc(snapUrl)}" src="${esc(clipUrl)}"></video>`
+        : `<img src="${esc(snapUrl)}" alt="${esc(label)}" />`;
+
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" id="backdrop">
+        <div class="modal" role="dialog" aria-modal="true">
+          <div class="modal-head">
+            <div>
+              <div class="modal-title">${esc(camName)} — ${esc(label)}</div>
+              <div class="modal-sub">${esc(when)} · ${esc(formatDuration(ev.start_time, ev.end_time))}</div>
+            </div>
+            <button class="btn" id="close-modal">✕ Close</button>
+          </div>
+          <div class="modal-media">${mediaHtml}</div>
+          <div class="modal-bar">
+            <div class="modal-group">
+              <button class="btn ${saved ? 'primary' : ''}" id="modal-save">${saved ? '★ Saved Forever' : '☆ Save Forever'}</button>
+              <a class="btn" href="${esc(clipUrl)}" download="frigate-${esc(ev.camera)}-${esc(ev.id)}.mp4">Download MP4</a>
+              ${ev.has_clip !== false ? `<button class="btn" id="modal-mode">${this._modalMode === 'video' ? 'HD Snapshot' : 'Video Clip'}</button>` : ''}
+            </div>
+            <div class="modal-group">
+              <button class="btn" id="modal-prev" ${hasPrev ? '' : 'disabled'}>← Prev</button>
+              <button class="btn" id="modal-next" ${hasNext ? '' : 'disabled'}>Next →</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    modalRoot.getElementById('backdrop').addEventListener('click', (e) => {
+      if (e.target.id === 'backdrop') this._closeModals();
+    });
+    modalRoot.getElementById('close-modal').addEventListener('click', () => this._closeModals());
+    modalRoot.getElementById('modal-save').addEventListener('click', () => this._toggleRetain(ev.id));
+    modalRoot.getElementById('modal-mode')?.addEventListener('click', () => {
+      this._modalMode = this._modalMode === 'video' ? 'snapshot' : 'video';
+      this._renderEventModal();
+    });
+    modalRoot.getElementById('modal-prev')?.addEventListener('click', () => this._stepModal(-1));
+    modalRoot.getElementById('modal-next')?.addEventListener('click', () => this._stepModal(1));
+  }
+
+  _renderLiveModal() {
+    const modalRoot = this.shadowRoot?.getElementById('modal-root');
+    const cam = this._camMap?.[this._liveCamId];
+    if (!modalRoot || !cam || !this._hass) return;
+    const stateObj = this._hass.states[cam.entity];
+
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop" id="backdrop">
+        <div class="modal" role="dialog" aria-modal="true">
+          <div class="modal-head">
+            <div>
+              <div class="modal-title">${esc(cam.name)} — Live</div>
+              <div class="modal-sub">Streaming via Home Assistant</div>
+            </div>
+            <button class="btn" id="close-modal">✕ Close</button>
+          </div>
+          <div class="modal-media" id="live-stream-slot"></div>
+          <div class="modal-bar">
+            <div class="modal-group">
+              <button class="btn" id="live-to-events">View ${esc(cam.name)} Events</button>
+              <button class="btn" id="live-more-info">HA Camera Popup</button>
+            </div>
+            <button class="btn" id="close-modal-2">Close</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const slot = modalRoot.getElementById('live-stream-slot');
+    if (stateObj && customElements.get('ha-camera-stream')) {
+      const stream = document.createElement('ha-camera-stream');
+      stream.hass = this._hass;
+      stream.stateObj = stateObj;
+      stream.controls = true;
+      stream.muted = true;
+      slot.appendChild(stream);
+    } else if (stateObj?.attributes?.entity_picture) {
+      const img = document.createElement('img');
+      img.src = stateObj.attributes.entity_picture;
+      img.alt = cam.name;
+      slot.appendChild(img);
+    } else {
+      slot.innerHTML = '<div class="thumb-fallback">Camera is currently offline</div>';
+    }
+
+    modalRoot.getElementById('backdrop').addEventListener('click', (e) => {
+      if (e.target.id === 'backdrop') this._closeModals();
+    });
+    modalRoot.getElementById('close-modal').addEventListener('click', () => this._closeModals());
+    modalRoot.getElementById('close-modal-2').addEventListener('click', () => this._closeModals());
+    modalRoot.getElementById('live-to-events').addEventListener('click', () => {
+      const id = cam.id;
+      this._closeModals();
+      this._openCameraEvents(id);
+    });
+    modalRoot.getElementById('live-more-info').addEventListener('click', () => {
+      this._closeModals();
+      this.dispatchEvent(
+        new CustomEvent('hass-more-info', {
+          bubbles: true,
+          composed: true,
+          detail: { entityId: cam.entity },
+        })
+      );
+    });
+  }
+}
+
+customElements.define('cameras-dashboard-card', CamerasDashboardCard);
+window.customCards = window.customCards || [];
+window.customCards.push({
+  type: 'cameras-dashboard-card',
+  name: 'Cameras Dashboard Card',
+  description: 'Clean Wyze/Ring-style Live & Events browser for Frigate cameras.',
+});
