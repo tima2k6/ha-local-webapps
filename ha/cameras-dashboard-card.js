@@ -111,7 +111,7 @@ class CamerasDashboardCard extends HTMLElement {
     this._loading = false;
     this._error = '';
     this._modalEventId = null;
-    this._modalMode = 'video'; // 'video' | 'snapshot'
+    this._modalMode = 'video'; // 'video' | 'snapshot' | 'preview'
     this._liveCamId = null;
     this._detailCamId = null;
     this._timelineTime = Date.now() / 1000;
@@ -1064,6 +1064,12 @@ class CamerasDashboardCard extends HTMLElement {
           border:1px solid #ffffff66; border-radius:24px; font:inherit; cursor:pointer;
         }
         .clip-loading[hidden] {display:none}
+        .clip-loading {z-index:3}
+        .frame-surface {position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+        .clip-toggle {position:absolute;bottom:10px;left:10px;z-index:2;background:#101820df;color:white;border:1px solid #ffffff60;border-radius:22px;padding:10px 16px;font:inherit}
+        .clip-toggle[hidden],.frame-surface[hidden] {display:none}
+        .clip-toggle.sound {left:auto;right:10px}
+        .clip-toggle.expand {left:auto;right:10px;bottom:auto;top:10px}
         .player-media {
           position:relative;
           background: #000;
@@ -1848,7 +1854,8 @@ class CamerasDashboardCard extends HTMLElement {
           <div class="player-group">
             <button class="btn ${saved ? 'primary' : ''}" data-action="save">${saved ? '★ Saved Forever' : '☆ Save Forever'}</button>
             ${ev.has_clip !== false ? `<a class="btn" href="${esc(mp4Url)}" download="frigate-${esc(ev.camera)}-${esc(ev.id)}.mp4">Download MP4</a>` : ''}
-            ${ev.has_clip !== false ? `<button class="btn" data-action="mode">${this._modalMode === 'video' ? 'Snapshot' : 'Video Clip'}</button>` : ''}
+            ${ev.has_clip !== false ? `<button class="btn" data-action="mode">${this._modalMode === 'snapshot' ? 'Video Clip' : 'Snapshot'}</button>` : ''}
+            ${ev.has_clip !== false && this._modalMode !== 'snapshot' ? `<button class="btn" data-action="preview">${this._modalMode === 'preview' ? 'Play full clip' : 'Motion preview'}</button>` : ''}
           </div>
           <div class="player-group event-nav">
             <button class="btn" data-action="prev" ${hasPrev ? '' : 'disabled'}>← Newer</button>
@@ -1860,18 +1867,59 @@ class CamerasDashboardCard extends HTMLElement {
     `;
 
     const mediaSlot = playerRoot.querySelector('[data-role="media"]');
-    if (this._modalMode === 'video' && ev.has_clip !== false) {
+    if (this._modalMode === 'preview') {
+      const img = new Image();
+      img.alt = 'Animated preview · ' + camName;
+      img.onerror = () => { img.onerror = null; img.src = previewUrl; img.alt = 'Event snapshot'; };
+      img.src = '/api/frigate/notifications/' + encodedId + '/event_preview.gif';
+      mediaSlot.append(img);
+      playerRoot.querySelector('.player-kind').textContent = 'MOTION PREVIEW';
+    } else if (this._modalMode === 'video' && ev.has_clip !== false) {
       const video = document.createElement('video');
-      video.controls = true;
+      const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+      video.controls = !ios;
+      video.defaultMuted = true;
+      video.setAttribute('playsinline','');
+      video.setAttribute('webkit-playsinline','');
       video.playsInline = true;
       video.autoplay = true;
       video.muted = true;
       video.preload = 'auto';
-      video.poster = previewUrl;
       const supportsNativeHls = Boolean(
         video.canPlayType && video.canPlayType('application/vnd.apple.mpegurl')
       );
       mediaSlot.appendChild(video);
+      // Show decoded pixels directly on iOS instead of relying on WKWebView's video layer.
+      const surface = document.createElement('canvas');
+      surface.hidden = true;
+      surface.className = 'frame-surface';
+      const ctx = surface.getContext('2d', {alpha:false});
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'clip-toggle';
+      toggle.hidden = true;
+      const togglePlayback = () => {
+        if (!video.paused && !video.ended) return video.pause();
+        if (video.ended) video.currentTime = 0;
+        video.play().catch(() => { toggle.textContent = 'Play'; });
+      };
+      toggle.onclick = surface.onclick = togglePlayback;
+      const sound = toggle.cloneNode(false);
+      sound.classList.add('sound');
+      sound.textContent = 'Unmute';
+      sound.onclick = () => {
+        video.muted = !video.muted;
+        sound.textContent = video.muted ? 'Unmute' : 'Mute';
+      };
+      const expand = toggle.cloneNode(false);
+      expand.classList.add('expand');
+      expand.textContent = 'Full screen';
+      expand.onclick = () => {
+        if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+        else mediaSlot.requestFullscreen?.().catch(() => {});
+      };
+      if (ios) mediaSlot.append(surface, toggle, sound, expand);
       const controls = playerRoot.querySelector('.seek-controls');
       const cover = document.createElement('div');
       cover.className = 'clip-loading';
@@ -1882,14 +1930,18 @@ class CamerasDashboardCard extends HTMLElement {
         this.src = thumbUrl;
       };
       const action = cover.querySelector('button');
-      // A seekable MP4 avoids unreliable HLS metadata and proxy Range responses.
-      // Some WebKit builds only decode the direct URL. Keep HLS for large clips.
-      const sources = ['buffer', 'direct', ...(supportsNativeHls ? ['hls'] : [])];
+      // Frigate's master can report hundreds of fps. Use its media playlist directly.
+      const sources = ios ? [...(supportsNativeHls ? ['hls'] : []), 'direct', 'buffer']
+        : ['buffer', 'direct', ...(supportsNativeHls ? ['hls'] : [])];
+      let paintId, lastPaint = -1;
       let attempt = 0, timer, controller, objectUrl, released = false;
       let resume = this._pendingSeek || 0;
       this._pendingSeek = null;
       const clearSource = () => {
         clearTimeout(timer);
+        cancelAnimationFrame(paintId);
+        lastPaint = -1;
+        surface.hidden = toggle.hidden = sound.hidden = expand.hidden = true;
         controller?.abort();
         if (objectUrl) URL.revokeObjectURL(objectUrl);
         objectUrl = null;
@@ -1912,6 +1964,11 @@ class CamerasDashboardCard extends HTMLElement {
         video.removeAttribute('src');
         video.load();
         if (!source) {
+          if (ios) {
+            this._modalMode = 'preview';
+            this._renderEventPlayer();
+            return;
+          }
           action.textContent = 'Video unavailable · Retry';
           action.disabled = false;
           action.onclick = () => this._renderEventPlayer();
@@ -1926,10 +1983,22 @@ class CamerasDashboardCard extends HTMLElement {
           clearTimeout(timer);
           timer = setTimeout(() => {
             if (!signal.aborted && !video.ended) next();
-          }, 10000);
+          }, ios ? 5500 : 10000);
         };
         arm();
-        let src = source === 'hls' ? hlsUrl : mp4Url;
+        let src = mp4Url;
+        if (source === 'hls') {
+          try {
+            const response = await fetch(hlsUrl, {signal});
+            if (!response.ok) throw Error('No playlist');
+            const variant = (await response.text()).split(/\r?\n/).find(s => /^index[-\w]*\.m3u8$/.test(s));
+            if (!variant) throw Error('No local media playlist');
+            src = hlsUrl.replace('master.m3u8', variant);
+          } catch {
+            if (!signal.aborted) return next();
+            return;
+          }
+        }
         if (source === 'buffer') {
           try {
             const response = await fetch(mp4Url, {signal});
@@ -1966,12 +2035,49 @@ class CamerasDashboardCard extends HTMLElement {
         });
         listen('waiting', () => { if (!video.paused) arm(); });
         listen('pause', () => { if (cover.hidden) clearTimeout(timer); });
-        listen('timeupdate', () => {
-          if (video.currentTime > 0 && video.videoWidth && video.readyState >= 2) {
-            resume = video.currentTime;
-            cover.hidden = true;
-            clearTimeout(timer);
+        const paint = () => {
+          if (signal.aborted || video.readyState < 2 || !video.videoWidth ||
+              video.currentTime <= 0 || video.currentTime === lastPaint) return;
+          if (ios || !cover.hidden) {
+            const w = ios ? Math.min(video.videoWidth,1280) : 48;
+            const h = Math.max(1,Math.round(w*video.videoHeight/video.videoWidth));
+            if (surface.width !== w || surface.height !== h) {
+              surface.width = w; surface.height = h;
+            }
+            try {
+              ctx.drawImage(video,0,0,w,h);
+              if (!cover.hidden) {
+                // A running audio clock or loaded metadata does not prove video decoded.
+                const row = ctx.getImageData(0,Math.floor(h/2),w,1).data;
+                if (!row.some((v,i) => i%4 !== 3 && v > 8)) return;
+              }
+            } catch {
+              if (ios) return;
+            }
           }
+          resume = lastPaint = video.currentTime;
+          cover.hidden = true;
+          clearTimeout(timer);
+          if (ios) {
+            surface.hidden = toggle.hidden = sound.hidden = false;
+            expand.hidden = !video.webkitEnterFullscreen && !mediaSlot.requestFullscreen;
+            toggle.textContent = video.ended ? 'Replay' : video.paused ? 'Play' : 'Pause';
+          }
+        };
+        const animate = () => {
+          if (signal.aborted) return;
+          paint();
+          if (!video.paused && !video.ended) paintId = requestAnimationFrame(animate);
+        };
+        listen('playing', () => {
+          if (ios) { cancelAnimationFrame(paintId); animate(); }
+        });
+        listen('timeupdate', paint);
+        listen('seeked', paint);
+        listen('pause', () => { toggle.textContent = 'Play'; });
+        listen('ended', () => {
+          if (!cover.hidden) { next(); return; }
+          toggle.textContent = 'Replay';
         });
         const play = () => {
           arm();
@@ -2038,9 +2144,13 @@ class CamerasDashboardCard extends HTMLElement {
     }
 
     playerRoot.querySelector('[data-action="close"]')?.addEventListener('click', () => this._closePlayer());
+    playerRoot.querySelector('[data-action="preview"]')?.addEventListener('click', () => {
+      this._modalMode = this._modalMode === 'preview' ? 'video' : 'preview';
+      this._renderEventPlayer();
+    });
     playerRoot.querySelector('[data-action="save"]')?.addEventListener('click', () => this._toggleRetain(ev.id));
     playerRoot.querySelector('[data-action="mode"]')?.addEventListener('click', () => {
-      this._modalMode = this._modalMode === 'video' ? 'snapshot' : 'video';
+      this._modalMode = this._modalMode === 'snapshot' ? 'video' : 'snapshot';
       this._renderEventPlayer();
     });
     playerRoot.querySelector('[data-action="prev"]')?.addEventListener('click', () => this._stepModal(-1));
