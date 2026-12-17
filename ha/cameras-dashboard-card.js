@@ -154,6 +154,7 @@ class CamerasDashboardCard extends HTMLElement {
       clearInterval(this._tickTimer);
       this._tickTimer = null;
     }
+    this._closePlayer();
   }
 
   set hass(hass) {
@@ -185,6 +186,14 @@ class CamerasDashboardCard extends HTMLElement {
 
   _cameraName(camId) {
     return this._camMap?.[camId]?.name || titleCase(camId);
+  }
+
+  _thumbUrl(ev) {
+    const id = encodeURIComponent(ev.id);
+    if (ev.has_snapshot === true) {
+      return `/api/frigate/notifications/${id}/snapshot.jpg?bbox=1`;
+    }
+    return `/api/frigate/notifications/${id}/thumbnail.jpg`;
   }
 
   _alertsOn() {
@@ -265,7 +274,7 @@ class CamerasDashboardCard extends HTMLElement {
       }
       this._renderMain();
       if (this._modalEventId) {
-        this._renderEventModal();
+        this._renderEventPlayer();
       }
     } catch (err) {
       this._error = err?.message || 'Failed to update saved state.';
@@ -281,36 +290,53 @@ class CamerasDashboardCard extends HTMLElement {
 
   _switchTab(tab) {
     if (this._tab === tab) return;
+    this._closePlayer();
     this._tab = tab;
     this._updateTabButtons();
     this._renderMain();
   }
 
   _openCameraEvents(camId) {
+    this._closePlayer();
     this._camFilter = camId;
     this._tab = 'events';
     this._updateTabButtons();
     this._fetchEvents();
   }
 
-  _openEventModal(eventId) {
+  _openEventPlayer(eventId) {
     const ev = this._events.find((e) => e.id === eventId);
     if (!ev) return;
+    this._liveCamId = null;
     this._modalEventId = eventId;
     this._modalMode = ev.has_clip === false ? 'snapshot' : 'video';
-    this._renderEventModal();
+    this._renderEventPlayer();
   }
 
-  _openLiveModal(camId) {
+  _openLivePlayer(camId) {
+    this._modalEventId = null;
     this._liveCamId = camId;
-    this._renderLiveModal();
+    this._renderLivePlayer();
+  }
+
+  _closePlayer() {
+    this._modalEventId = null;
+    this._liveCamId = null;
+    const playerRoot = this.shadowRoot?.getElementById('player-root');
+    if (playerRoot) {
+      playerRoot.querySelectorAll('video').forEach((v) => {
+        try {
+          v.pause?.();
+          v.removeAttribute?.('src');
+          v.load?.();
+        } catch (_) {}
+      });
+      playerRoot.innerHTML = '';
+    }
   }
 
   _closeModals() {
-    this._modalEventId = null;
-    this._liveCamId = null;
-    const modalRoot = this.shadowRoot.getElementById('modal-root');
-    if (modalRoot) modalRoot.innerHTML = '';
+    this._closePlayer();
   }
 
   _stepModal(delta) {
@@ -320,7 +346,7 @@ class CamerasDashboardCard extends HTMLElement {
     if (!next) return;
     this._modalEventId = next.id;
     this._modalMode = next.has_clip === false ? 'snapshot' : 'video';
-    this._renderEventModal();
+    this._renderEventPlayer();
   }
 
   _renderAll() {
@@ -668,29 +694,19 @@ class CamerasDashboardCard extends HTMLElement {
           color: #fca5a5;
           margin-bottom: 14px;
         }
-        .modal-backdrop {
-          position: fixed;
-          inset: 0;
-          z-index: 9999;
-          background: rgba(0, 0, 0, 0.82);
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          padding: 14px;
-        }
-        .modal {
+        .inline-player {
           width: 100%;
-          max-width: 920px;
-          max-height: 92vh;
+          margin-bottom: 16px;
           background: var(--card-background-color, #18181b);
           color: var(--primary-text-color);
           border: 1px solid var(--divider-color, rgba(255,255,255,0.16));
-          border-radius: 16px;
+          border-radius: var(--ha-card-border-radius, 16px);
           overflow: hidden;
           display: flex;
           flex-direction: column;
+          box-shadow: 0 6px 24px rgba(0, 0, 0, 0.28);
         }
-        .modal-head {
+        .player-head {
           padding: 11px 14px;
           display: flex;
           align-items: center;
@@ -698,33 +714,43 @@ class CamerasDashboardCard extends HTMLElement {
           gap: 10px;
           border-bottom: 1px solid var(--divider-color, rgba(255,255,255,0.1));
         }
-        .modal-title {
+        .player-title {
           font-weight: 600;
           font-size: 0.98rem;
         }
-        .modal-sub {
+        .player-sub {
           font-size: 0.8rem;
           color: var(--secondary-text-color);
         }
-        .modal-media {
+        .player-media {
           background: #000;
           width: 100%;
           aspect-ratio: 16 / 9;
-          max-height: 66vh;
+          max-height: 62vh;
           display: flex;
           align-items: center;
           justify-content: center;
           overflow: hidden;
+          position: relative;
         }
-        .modal-media video,
-        .modal-media img,
-        .modal-media ha-camera-stream {
+        .player-media video,
+        .player-media img,
+        .player-media ha-camera-stream {
           width: 100%;
           height: 100%;
           object-fit: contain;
           display: block;
         }
-        .modal-bar {
+        .player-msg {
+          padding: 24px 16px;
+          text-align: center;
+          color: #e2e8f0;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 10px;
+        }
+        .player-bar {
           padding: 10px 14px;
           display: flex;
           flex-wrap: wrap;
@@ -733,7 +759,7 @@ class CamerasDashboardCard extends HTMLElement {
           gap: 8px;
           border-top: 1px solid var(--divider-color, rgba(255,255,255,0.1));
         }
-        .modal-group {
+        .player-group {
           display: flex;
           flex-wrap: wrap;
           gap: 8px;
@@ -760,9 +786,9 @@ class CamerasDashboardCard extends HTMLElement {
             <button class="pill-btn" id="refresh-btn" title="Refresh events">↻ Refresh</button>
           </div>
         </div>
+        <div id="player-root"></div>
         <div id="main"></div>
       </div>
-      <div id="modal-root"></div>
     `;
 
     this.shadowRoot.getElementById('tab-live').addEventListener('click', () => this._switchTab('live'));
@@ -892,7 +918,7 @@ class CamerasDashboardCard extends HTMLElement {
     main.innerHTML = `<div class="cam-grid">${cardsHtml}</div>`;
 
     main.querySelectorAll('[data-live-cam]').forEach((el) => {
-      el.addEventListener('click', () => this._openLiveModal(el.dataset.liveCam));
+      el.addEventListener('click', () => this._openLivePlayer(el.dataset.liveCam));
     });
     main.querySelectorAll('[data-events-cam]').forEach((el) => {
       el.addEventListener('click', (e) => {
@@ -948,13 +974,13 @@ class CamerasDashboardCard extends HTMLElement {
               const label = titleCase(ev.label);
               const badgeCls =
                 ev.label === 'person' ? 'person' : ev.label === 'car' ? 'car' : '';
-              const snap = `/api/frigate/notifications/${encodeURIComponent(ev.id)}/snapshot.jpg?bbox=1`;
+              const previewUrl = this._thumbUrl(ev);
               const thumb = `/api/frigate/notifications/${encodeURIComponent(ev.id)}/thumbnail.jpg`;
               const saved = Boolean(ev.retain_indefinitely);
               return `
                 <div class="ev-card" data-ev-id="${esc(ev.id)}">
                   <div class="thumb-wrap">
-                    <img src="${esc(snap)}" alt="${esc(label)}" loading="lazy"
+                    <img src="${esc(previewUrl)}" alt="${esc(label)}" loading="lazy"
                       onerror="if(!this.dataset.fb){this.dataset.fb='1';this.src='${esc(thumb)}';}else{this.style.display='none';}" />
                     <span class="obj-badge ${badgeCls}">${esc(label)}</span>
                     <button class="star-btn ${saved ? 'saved' : ''}" data-star-id="${esc(ev.id)}" title="${saved ? 'Remove from Saved' : 'Save Forever'}">
@@ -1009,14 +1035,23 @@ class CamerasDashboardCard extends HTMLElement {
       });
     });
     main.querySelectorAll('[data-ev-id]').forEach((card) => {
-      card.addEventListener('click', () => this._openEventModal(card.dataset.evId));
+      card.addEventListener('click', () => this._openEventPlayer(card.dataset.evId));
     });
   }
 
-  _renderEventModal() {
-    const modalRoot = this.shadowRoot?.getElementById('modal-root');
+  _renderEventPlayer() {
+    const playerRoot = this.shadowRoot?.getElementById('player-root');
     const idx = this._events.findIndex((e) => e.id === this._modalEventId);
-    if (!modalRoot || idx === -1) return;
+    if (!playerRoot || idx === -1) return;
+
+    playerRoot.querySelectorAll('video').forEach((v) => {
+      try {
+        v.pause?.();
+        v.removeAttribute?.('src');
+        v.load?.();
+      } catch (_) {}
+    });
+
     const ev = this._events[idx];
     const camName = this._cameraName(ev.camera);
     const label = titleCase(ev.label);
@@ -1027,85 +1062,128 @@ class CamerasDashboardCard extends HTMLElement {
       hour: 'numeric',
       minute: '2-digit',
     });
-    const clipUrl = `/api/frigate/notifications/${encodeURIComponent(ev.id)}/clip.mp4`;
-    const snapUrl = `/api/frigate/notifications/${encodeURIComponent(ev.id)}/snapshot.jpg?bbox=1`;
+    const encodedId = encodeURIComponent(ev.id);
+    const hlsUrl = `/api/frigate/notifications/${encodedId}/master.m3u8`;
+    const mp4Url = `/api/frigate/notifications/${encodedId}/clip.mp4`;
+    const previewUrl = this._thumbUrl(ev);
+    const thumbUrl = `/api/frigate/notifications/${encodedId}/thumbnail.jpg`;
     const saved = Boolean(ev.retain_indefinitely);
     const hasPrev = idx > 0;
     const hasNext = idx < this._events.length - 1;
 
-    const mediaHtml =
-      this._modalMode === 'video' && ev.has_clip !== false
-        ? `<video controls autoplay playsinline poster="${esc(snapUrl)}" src="${esc(clipUrl)}"></video>`
-        : `<img src="${esc(snapUrl)}" alt="${esc(label)}" />`;
-
-    modalRoot.innerHTML = `
-      <div class="modal-backdrop" id="backdrop">
-        <div class="modal" role="dialog" aria-modal="true">
-          <div class="modal-head">
-            <div>
-              <div class="modal-title">${esc(camName)} — ${esc(label)}</div>
-              <div class="modal-sub">${esc(when)} · ${esc(formatDuration(ev.start_time, ev.end_time))}</div>
-            </div>
-            <button class="btn" id="close-modal">✕ Close</button>
+    playerRoot.innerHTML = `
+      <div class="inline-player" role="region" aria-label="Recorded event player">
+        <div class="player-head">
+          <div>
+            <div class="player-title">${esc(camName)} — ${esc(label)}</div>
+            <div class="player-sub">${esc(when)} · ${esc(formatDuration(ev.start_time, ev.end_time))}</div>
           </div>
-          <div class="modal-media">${mediaHtml}</div>
-          <div class="modal-bar">
-            <div class="modal-group">
-              <button class="btn ${saved ? 'primary' : ''}" id="modal-save">${saved ? '★ Saved Forever' : '☆ Save Forever'}</button>
-              <a class="btn" href="${esc(clipUrl)}" download="frigate-${esc(ev.camera)}-${esc(ev.id)}.mp4">Download MP4</a>
-              ${ev.has_clip !== false ? `<button class="btn" id="modal-mode">${this._modalMode === 'video' ? 'HD Snapshot' : 'Video Clip'}</button>` : ''}
-            </div>
-            <div class="modal-group">
-              <button class="btn" id="modal-prev" ${hasPrev ? '' : 'disabled'}>← Prev</button>
-              <button class="btn" id="modal-next" ${hasNext ? '' : 'disabled'}>Next →</button>
-            </div>
+          <button class="btn" data-action="close">✕ Close</button>
+        </div>
+        <div class="player-media" data-role="media"></div>
+        <div class="player-bar">
+          <div class="player-group">
+            <button class="btn ${saved ? 'primary' : ''}" data-action="save">${saved ? '★ Saved Forever' : '☆ Save Forever'}</button>
+            <a class="btn" href="${esc(mp4Url)}" download="frigate-${esc(ev.camera)}-${esc(ev.id)}.mp4">Download MP4</a>
+            ${ev.has_clip !== false ? `<button class="btn" data-action="mode">${this._modalMode === 'video' ? 'Snapshot' : 'Video Clip'}</button>` : ''}
+          </div>
+          <div class="player-group">
+            <button class="btn" data-action="prev" ${hasPrev ? '' : 'disabled'}>← Prev</button>
+            <button class="btn" data-action="next" ${hasNext ? '' : 'disabled'}>Next →</button>
           </div>
         </div>
       </div>
     `;
 
-    modalRoot.getElementById('backdrop').addEventListener('click', (e) => {
-      if (e.target.id === 'backdrop') this._closeModals();
-    });
-    modalRoot.getElementById('close-modal').addEventListener('click', () => this._closeModals());
-    modalRoot.getElementById('modal-save').addEventListener('click', () => this._toggleRetain(ev.id));
-    modalRoot.getElementById('modal-mode')?.addEventListener('click', () => {
+    const mediaSlot = playerRoot.querySelector('[data-role="media"]');
+    if (this._modalMode === 'video' && ev.has_clip !== false) {
+      const video = document.createElement('video');
+      video.controls = true;
+      video.playsInline = true;
+      video.autoplay = true;
+      video.muted = true;
+      video.preload = 'auto';
+      video.poster = previewUrl;
+      const supportsNativeHls = Boolean(
+        video.canPlayType && video.canPlayType('application/vnd.apple.mpegurl')
+      );
+      video.src = supportsNativeHls ? hlsUrl : mp4Url;
+
+      let triedFallback = false;
+      video.addEventListener('error', () => {
+        if (!triedFallback && video.src.includes('master.m3u8')) {
+          triedFallback = true;
+          video.src = mp4Url;
+          video.load?.();
+          return;
+        }
+        mediaSlot.innerHTML = `
+          <div class="player-msg">
+            <div>Video preview could not play in this browser.</div>
+            <div class="player-group">
+              <a class="btn primary" href="${esc(mp4Url)}" target="_blank" rel="noopener">Open MP4</a>
+              <button class="btn" data-action="fallback-snap">View Snapshot</button>
+            </div>
+          </div>
+        `;
+        mediaSlot.querySelector('[data-action="fallback-snap"]')?.addEventListener('click', () => {
+          this._modalMode = 'snapshot';
+          this._renderEventPlayer();
+        });
+      });
+
+      mediaSlot.appendChild(video);
+    } else {
+      const img = document.createElement('img');
+      img.src = previewUrl;
+      img.alt = label;
+      img.addEventListener('error', () => {
+        if (!img.dataset.fb) {
+          img.dataset.fb = '1';
+          img.src = thumbUrl;
+        }
+      });
+      mediaSlot.appendChild(img);
+    }
+
+    playerRoot.querySelector('[data-action="close"]')?.addEventListener('click', () => this._closePlayer());
+    playerRoot.querySelector('[data-action="save"]')?.addEventListener('click', () => this._toggleRetain(ev.id));
+    playerRoot.querySelector('[data-action="mode"]')?.addEventListener('click', () => {
       this._modalMode = this._modalMode === 'video' ? 'snapshot' : 'video';
-      this._renderEventModal();
+      this._renderEventPlayer();
     });
-    modalRoot.getElementById('modal-prev')?.addEventListener('click', () => this._stepModal(-1));
-    modalRoot.getElementById('modal-next')?.addEventListener('click', () => this._stepModal(1));
+    playerRoot.querySelector('[data-action="prev"]')?.addEventListener('click', () => this._stepModal(-1));
+    playerRoot.querySelector('[data-action="next"]')?.addEventListener('click', () => this._stepModal(1));
+    playerRoot.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
   }
 
-  _renderLiveModal() {
-    const modalRoot = this.shadowRoot?.getElementById('modal-root');
+  _renderLivePlayer() {
+    const playerRoot = this.shadowRoot?.getElementById('player-root');
     const cam = this._camMap?.[this._liveCamId];
-    if (!modalRoot || !cam || !this._hass) return;
+    if (!playerRoot || !cam || !this._hass) return;
     const stateObj = this._hass.states[cam.entity];
 
-    modalRoot.innerHTML = `
-      <div class="modal-backdrop" id="backdrop">
-        <div class="modal" role="dialog" aria-modal="true">
-          <div class="modal-head">
-            <div>
-              <div class="modal-title">${esc(cam.name)} — Live</div>
-              <div class="modal-sub">Streaming via Home Assistant</div>
-            </div>
-            <button class="btn" id="close-modal">✕ Close</button>
+    playerRoot.innerHTML = `
+      <div class="inline-player" role="region" aria-label="Live camera player">
+        <div class="player-head">
+          <div>
+            <div class="player-title">${esc(cam.name)} — Live</div>
+            <div class="player-sub">Streaming via Home Assistant</div>
           </div>
-          <div class="modal-media" id="live-stream-slot"></div>
-          <div class="modal-bar">
-            <div class="modal-group">
-              <button class="btn" id="live-to-events">View ${esc(cam.name)} Events</button>
-              <button class="btn" id="live-more-info">HA Camera Popup</button>
-            </div>
-            <button class="btn" id="close-modal-2">Close</button>
+          <button class="btn" data-action="close">✕ Close</button>
+        </div>
+        <div class="player-media" data-role="live-slot"></div>
+        <div class="player-bar">
+          <div class="player-group">
+            <button class="btn" data-action="events">View ${esc(cam.name)} Events</button>
+            <button class="btn" data-action="more-info">HA Camera Popup</button>
           </div>
+          <button class="btn" data-action="close-2">Close</button>
         </div>
       </div>
     `;
 
-    const slot = modalRoot.getElementById('live-stream-slot');
+    const slot = playerRoot.querySelector('[data-role="live-slot"]');
     if (stateObj && customElements.get('ha-camera-stream')) {
       const stream = document.createElement('ha-camera-stream');
       stream.hass = this._hass;
@@ -1122,18 +1200,15 @@ class CamerasDashboardCard extends HTMLElement {
       slot.innerHTML = '<div class="thumb-fallback">Camera is currently offline</div>';
     }
 
-    modalRoot.getElementById('backdrop').addEventListener('click', (e) => {
-      if (e.target.id === 'backdrop') this._closeModals();
-    });
-    modalRoot.getElementById('close-modal').addEventListener('click', () => this._closeModals());
-    modalRoot.getElementById('close-modal-2').addEventListener('click', () => this._closeModals());
-    modalRoot.getElementById('live-to-events').addEventListener('click', () => {
+    playerRoot.querySelector('[data-action="close"]')?.addEventListener('click', () => this._closePlayer());
+    playerRoot.querySelector('[data-action="close-2"]')?.addEventListener('click', () => this._closePlayer());
+    playerRoot.querySelector('[data-action="events"]')?.addEventListener('click', () => {
       const id = cam.id;
-      this._closeModals();
+      this._closePlayer();
       this._openCameraEvents(id);
     });
-    modalRoot.getElementById('live-more-info').addEventListener('click', () => {
-      this._closeModals();
+    playerRoot.querySelector('[data-action="more-info"]')?.addEventListener('click', () => {
+      this._closePlayer();
       this.dispatchEvent(
         new CustomEvent('hass-more-info', {
           bubbles: true,
@@ -1142,6 +1217,7 @@ class CamerasDashboardCard extends HTMLElement {
         })
       );
     });
+    playerRoot.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
   }
 }
 
