@@ -111,6 +111,9 @@ class CamerasDashboardCard extends HTMLElement {
     this._timelineTime = Date.now() / 1000;
     this._timelineScale = 0.4;
     this._historyRequest = null;
+    this._gridVisible = new Set();
+    this._gridStreams = new Map();
+    this._onVisibility = () => this._syncGridStreams();
     this._snapshotTick = Date.now();
     this._lastStateKey = '';
     this._initialLoaded = false;
@@ -147,6 +150,7 @@ class CamerasDashboardCard extends HTMLElement {
 
   connectedCallback() {
     document.addEventListener('keydown', this._onKeyDown);
+    document.addEventListener('visibilitychange', this._onVisibility);
     this._tickTimer = window.setInterval(() => {
       if (this._detailCamId && this._liveCamId && !this._timelineDragging && !document.hidden) {
         this._timelineTime = Date.now() / 1000;
@@ -162,6 +166,8 @@ class CamerasDashboardCard extends HTMLElement {
 
   disconnectedCallback() {
     document.removeEventListener('keydown', this._onKeyDown);
+    document.removeEventListener('visibilitychange', this._onVisibility);
+    this._stopGridStreams();
     if (this._tickTimer) {
       clearInterval(this._tickTimer);
       this._tickTimer = null;
@@ -332,6 +338,7 @@ class CamerasDashboardCard extends HTMLElement {
 
   _openCameraDetail(camId, selected = null) {
     if (!this._camMap?.[camId]) return;
+    this._stopGridStreams();
     this._closePlayer();
     this._returnToEvents = this._tab === 'events';
     this._detailCamId = camId;
@@ -633,6 +640,7 @@ class CamerasDashboardCard extends HTMLElement {
 
   _renderAll() {
     if (!this.shadowRoot) return;
+    this._stopGridStreams();
     this.shadowRoot.innerHTML = `
       <style>
         :host {
@@ -765,6 +773,12 @@ class CamerasDashboardCard extends HTMLElement {
           object-fit: cover;
           display: block;
         }
+        .grid-stream-slot { position: absolute; inset: 0; overflow: hidden; }
+        .grid-stream-slot ha-camera-stream {
+          position: absolute; inset: 0; display: block; width: 100%; height: 100%;
+          opacity: 0; pointer-events: none;
+        }
+        .grid-stream-slot ha-camera-stream.stream-ready { opacity: 1; }
         .thumb-fallback {
           position: absolute;
           inset: 0;
@@ -777,6 +791,8 @@ class CamerasDashboardCard extends HTMLElement {
         }
         .status-chip {
           position: absolute;
+          z-index: 1;
+          pointer-events: none;
           top: 10px;
           left: 10px;
           padding: 3px 9px;
@@ -1263,14 +1279,132 @@ class CamerasDashboardCard extends HTMLElement {
   }
 
   _renderLiveCardsState() {
-    if (!this._hass || !this.config) return;
-    for (const cam of this.config.cameras) {
-      const chip = this.shadowRoot?.getElementById(`status-${cam.id}`);
+    if (!this._hass || !this.config || this._detailCamId) return;
+    this._observeGridStreams();
+  }
+
+  _stopGridStreams() {
+    this._gridObserver?.disconnect();
+    this._gridObserver = null;
+    this._gridVisible.clear();
+    for (const stream of this._gridStreams.values()) {
+      stream.element.remove();
+
+    }
+    this._gridStreams.clear();
+  }
+
+  _observeGridStreams() {
+    if (!this.isConnected || this._detailCamId || this._tab !== 'live') return;
+    const slots = [...this.shadowRoot.querySelectorAll('.grid-stream-slot')];
+    if (!this._gridObserver && 'IntersectionObserver' in window) {
+      this._gridObserver = new IntersectionObserver(entries => {
+        for (const entry of entries) {
+          const id = entry.target.dataset.gridCamera;
+          if (entry.isIntersecting) this._gridVisible.add(id);
+          else this._gridVisible.delete(id);
+        }
+        this._syncGridStreams();
+      });
+      slots.forEach(slot => this._gridObserver.observe(slot));
+    } else if (!this._gridObserver) {
+      slots.forEach(slot => this._gridVisible.add(slot.dataset.gridCamera));
+    }
+    if (this._hass && !customElements.get('ha-camera-stream') && !this._gridLoader) {
+      this._gridLoader = Promise.resolve().then(async () => {
+        if (typeof window.loadCardHelpers === 'function') {
+          const helpers = await window.loadCardHelpers();
+          const camera = this.config.cameras.find(c => {
+            const state = this._hass?.states?.[c.entity]?.state;
+            return state && !['off', 'unknown', 'unavailable'].includes(state);
+          });
+          const entity = camera?.entity || this.config.cameras[0]?.entity;
+          if (entity) helpers.createCardElement({ type: 'picture-entity', entity, camera_view: 'live' });
+        }
+        await customElements.whenDefined('ha-camera-stream');
+        this._syncGridStreams();
+        if (this._liveCamId) this._renderLivePlayer();
+      }).catch(() => { this._gridLoader = null; });
+    }
+    this._syncGridStreams();
+  }
+
+  _syncGridStreams() {
+    const active = this.isConnected && !document.hidden && !this._detailCamId && this._tab === 'live';
+    for (const [id, stream] of this._gridStreams) {
+      const state = this._hass?.states?.[this._camMap?.[id]?.entity];
+      if (!active || !this._gridVisible.has(id) || !state || ['off', 'unknown', 'unavailable'].includes(state.state)) {
+        stream.element.remove();
+
+        this._gridStreams.delete(id);
+      } else {
+        stream.element.hass = this._hass;
+        stream.element.stateObj = state;
+      }
+    }
+    if (active && customElements.get('ha-camera-stream')) {
+      for (const slot of this.shadowRoot.querySelectorAll('.grid-stream-slot')) {
+        const id = slot.dataset.gridCamera;
+        const state = this._hass?.states?.[this._camMap?.[id]?.entity];
+        if (!this._gridVisible.has(id) || this._gridStreams.has(id) || !state || ['off', 'unknown', 'unavailable'].includes(state.state)) continue;
+        const element = document.createElement('ha-camera-stream');
+        const stream = { element, status: 'Connecting' };
+        this._gridStreams.set(id, stream);
+        const status = value => {
+          if (this._gridStreams.get(id) !== stream || stream.status === value) return;
+          stream.status = value;
+          element.classList.toggle('stream-ready', value === 'Live');
+          this._syncGridStreams();
+        };
+        element.addEventListener('camera-stream-status-changed', e => {
+          if (e.detail?.unavailable || e.detail?.disconnected) return status('Preview');
+          if (typeof e.detail?.connecting === 'boolean') {
+            return status(e.detail.connecting ? 'Connecting' : 'Live');
+          }
+          const value = typeof e.detail === 'string' ? e.detail : e.detail?.status;
+          if (['playing', 'live', 'streaming'].includes(value)) status('Live');
+          else if (['error', 'failed', 'idle', 'disconnected'].includes(value)) status('Preview');
+          else if (value) status('Connecting');
+        });
+        element.addEventListener('error', () => status('Preview'));
+        element.addEventListener('loadeddata', () => status('Live'));
+        element.addEventListener('load', () => status('Live'));
+        element.muted = true;
+        element.controls = false;
+        element.fitMode = 'cover';
+        element.hass = this._hass;
+        element.stateObj = state;
+        slot.appendChild(element);
+      }
+    }
+    for (const cam of this.config?.cameras || []) {
+      const chip = this.shadowRoot.getElementById(`status-${cam.id}`);
       if (!chip) continue;
-      const st = this._hass.states[cam.entity];
-      const online = st && st.state !== 'unavailable' && st.state !== 'unknown' && st.state !== 'off';
-      chip.className = `status-chip ${online ? 'live' : ''}`;
-      chip.innerHTML = `<span class="dot"></span>${online ? 'Preview' : 'Off / Idle'}`;
+      const state = this._hass?.states?.[cam.entity];
+      const online = state && !['off', 'unknown', 'unavailable'].includes(state.state);
+      const slot = chip.parentElement.querySelector('.grid-stream-slot');
+      const pic = online && state.attributes?.entity_picture;
+      const image = slot.querySelector('img');
+      if (!pic) {
+        image?.remove();
+        let fallback = slot.querySelector('.thumb-fallback');
+        if (!fallback) {
+          fallback = document.createElement('div');
+          fallback.className = 'thumb-fallback';
+          slot.prepend(fallback);
+        }
+        fallback.textContent = online ? 'Waiting for video' : 'Camera offline';
+      } else if (!image) {
+        slot.querySelector('.thumb-fallback')?.remove();
+        const still = document.createElement('img');
+        still.id = 'img-' + cam.id;
+        still.alt = cam.name;
+        still.src = pic;
+        slot.prepend(still);
+      }
+      const label = online ? (this._gridStreams.get(cam.id)?.status || 'Preview') : 'Off / Idle';
+      chip.className = `status-chip ${label === 'Live' ? 'live' : ''}`;
+      chip.innerHTML = `<span class="dot"></span>${label}`;
     }
   }
 
@@ -1292,7 +1426,7 @@ class CamerasDashboardCard extends HTMLElement {
       const img = this.shadowRoot?.getElementById(`img-${cam.id}`);
       const st = this._hass.states[cam.entity];
       const pic = st?.attributes?.entity_picture;
-      if (img && pic) {
+      if (img && pic && this._gridVisible.has(cam.id) && this._gridStreams.get(cam.id)?.status !== 'Live') {
         const sep = pic.includes('?') ? '&' : '?';
         img.src = `${pic}${sep}_t=${this._snapshotTick}`;
       }
@@ -1306,11 +1440,16 @@ class CamerasDashboardCard extends HTMLElement {
     if (this._tab === 'live') {
       this._renderLiveView(main);
     } else {
+      this._stopGridStreams();
       this._renderEventsView(main);
     }
   }
 
   _renderLiveView(main) {
+    if (main.querySelector('.cam-grid')) {
+      this._observeGridStreams();
+      return;
+    }
     const cardsHtml = this.config.cameras
       .map((cam) => {
         const st = this._hass?.states?.[cam.entity];
@@ -1325,9 +1464,11 @@ class CamerasDashboardCard extends HTMLElement {
         return `
           <div class="cam-card">
             <div class="thumb-wrap" data-live-cam="${esc(cam.id)}">
-              ${src ? `<img id="img-${esc(cam.id)}" src="${esc(src)}" alt="${esc(cam.name)}" />` : `<div class="thumb-fallback">Camera offline</div>`}
+              <div class="grid-stream-slot" data-grid-camera="${esc(cam.id)}">
+              ${src && online ? `<img id="img-${esc(cam.id)}" src="${esc(src)}" alt="${esc(cam.name)}" />` : `<div class="thumb-fallback">Camera offline</div>`}
+              </div>
               <div class="status-chip ${online ? 'live' : ''}" id="status-${esc(cam.id)}">
-                <span class="dot"></span>${online ? 'Preview' : 'Off / Idle'}
+                <span class="dot"></span>${online ? 'Connecting' : 'Off / Idle'}
               </div>
             </div>
             <div class="cam-body">
@@ -1350,6 +1491,7 @@ class CamerasDashboardCard extends HTMLElement {
     main.querySelectorAll('[data-live-cam]').forEach((el) => {
       el.addEventListener('click', e => { e.stopPropagation(); this._openCameraDetail(el.dataset.liveCam); });
     });
+    this._observeGridStreams();
     main.querySelectorAll('[data-events-cam]').forEach((el) => {
       el.addEventListener('click', (e) => {
         e.stopPropagation();
