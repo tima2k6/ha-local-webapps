@@ -63,7 +63,7 @@ function formatRelative(ts) {
   if (!ts) return '';
   const diffSec = Math.max(0, Math.floor(Date.now() / 1000 - ts));
   if (diffSec < 45) return 'just now';
-  const mins = Math.floor(diffSec / 60);
+  const mins = Math.max(1, Math.floor(diffSec / 60));
   if (mins < 60) return `${mins}m ago`;
   const hrs = Math.floor(mins / 60);
   if (hrs < 24) return `${hrs}h ago`;
@@ -97,6 +97,9 @@ class CamerasDashboardCard extends HTMLElement {
     super();
     this.attachShadow({ mode: 'open' });
     this._tab = 'live';
+    this._eventLayout = 'list';
+    this._eventLimit = 80;
+    this._recent = [];
     this._camFilter = 'all';
     this._labelFilter = 'all';
     this._rangeFilter = '7d';
@@ -158,6 +161,7 @@ class CamerasDashboardCard extends HTMLElement {
         if (!this._historyLoading && Date.now() - this._historyUpdated > 60000) this._fetchCameraHistory(this._detailCamId);
       }
       if (this._tab === 'live' && !this._liveCamId && !this._modalEventId && !document.hidden) {
+        if (!this._detailCamId && !this._loading && Date.now() - this._lastFetch > 60000) this._fetchEvents();
         this._snapshotTick = Date.now();
         this._refreshLiveThumbnails();
       }
@@ -230,9 +234,12 @@ class CamerasDashboardCard extends HTMLElement {
     return Boolean(id && this._hass?.states?.[id]?.state === 'on');
   }
 
-  async _fetchEvents() {
+  async _fetchEvents(extend = false) {
     if (!this._hass || !this.config || this._detailCamId) return;
+    if (!extend) this._eventLimit = 80;
+    const live = this._tab === 'live';
     const request = this._eventRequest = Symbol();
+    this._lastFetch = Date.now();
     this._loading = true;
     this._error = '';
     this._renderMain();
@@ -240,18 +247,18 @@ class CamerasDashboardCard extends HTMLElement {
     const msg = {
       type: 'frigate/events/get',
       instance_id: this.config.instance_id,
-      limit: 80,
+      limit: this._eventLimit,
     };
 
-    if (this._camFilter !== 'all') {
+    if (!live && this._camFilter !== 'all') {
       msg.cameras = [this._camFilter];
     }
-    if (this._labelFilter !== 'all') {
+    if (!live && this._labelFilter !== 'all') {
       msg.labels = [this._labelFilter];
     }
-    if (this._rangeFilter === 'today') {
+    if (!live && this._rangeFilter === 'today') {
       msg.after = startOfTodayEpoch();
-    } else if (this._rangeFilter === '7d') {
+    } else if (live || this._rangeFilter === '7d') {
       msg.after = Math.floor(Date.now() / 1000) - 7 * 86400;
     } else if (this._rangeFilter === 'saved') {
       msg.favorites = true;
@@ -261,10 +268,11 @@ class CamerasDashboardCard extends HTMLElement {
       const res = await this._hass.callWS(msg);
       if (request !== this._eventRequest) return;
       const list = typeof res === 'string' ? JSON.parse(res) : Array.isArray(res) ? res : [];
-      this._events = list;
+      this._events = list.sort((a,b) => b.start_time - a.start_time);
 
       // Keep "last event per camera" updated whenever querying across all cameras/labels
-      if (this._camFilter === 'all' && this._labelFilter === 'all' && this._rangeFilter !== 'saved') {
+      if (live || (this._camFilter === 'all' && this._labelFilter === 'all' && this._rangeFilter === '7d')) {
+        this._recent = list.slice(0, 4);
         const latest = {};
         for (const ev of list) {
           if (!latest[ev.camera] || ev.start_time > latest[ev.camera].start_time) {
@@ -307,6 +315,7 @@ class CamerasDashboardCard extends HTMLElement {
         }
       }
       this._renderMain();
+      if (this._detailCamId) this._renderHistory();
       const save = this.shadowRoot?.querySelector('[data-action="save"]');
       if (save && this._modalEventId === eventId) {
         save.textContent = nextRetain ? '★ Saved Forever' : '☆ Save Forever';
@@ -328,12 +337,18 @@ class CamerasDashboardCard extends HTMLElement {
     if (this._tab === tab) return;
     this._closePlayer();
     this._tab = tab;
+    this._events = [];
     this._updateTabButtons();
-    this._renderMain();
+    this._fetchEvents();
   }
 
   _openCameraEvents(camId) {
-    this._openCameraDetail(camId);
+    this._camFilter = camId;
+    this._labelFilter = 'all';
+    this._rangeFilter = '7d';
+    this._eventLayout = 'list';
+    this._switchTab('events');
+    this.shadowRoot.querySelector('.wrap').scrollIntoView({block:'start'});
   }
 
   _openCameraDetail(camId, selected = null) {
@@ -341,6 +356,8 @@ class CamerasDashboardCard extends HTMLElement {
     this._stopGridStreams();
     this._closePlayer();
     this._returnToEvents = this._tab === 'events';
+    this._returnEvent = this._returnToEvents && selected?.id;
+    this._returnLimit = this._eventLimit;
     this._detailCamId = camId;
     this._timelineScale = 0.4;
     this._timelineDragging = false;
@@ -348,7 +365,7 @@ class CamerasDashboardCard extends HTMLElement {
     this.shadowRoot.querySelector('.wrap').scrollIntoView({block:'start'});
     this._eventRequest = null;
     this._timelineTime = Date.now() / 1000;
-    this._events = selected ? this._events.filter(e => e.camera === camId) : [];
+    this._events = selected ? [selected] : [];
     this._setDetailLayout();
     if (selected) this._playTimelineEvent(selected.id);
     else this._openLivePlayer(camId);
@@ -363,8 +380,14 @@ class CamerasDashboardCard extends HTMLElement {
     this._tab = this._returnToEvents ? 'events' : 'live';
     this._updateTabButtons();
     this._events = [];
-    this._fetchEvents();
-    this._renderMain();
+    this._eventLimit = this._returnLimit || 80;
+    const anchor = this._returnEvent;
+    this._fetchEvents(true).then(() => {
+      if (!anchor || this._detailCamId || this._tab !== 'events') return;
+      const row = this.shadowRoot.querySelector('#main [data-ev-id="' + CSS.escape(anchor) + '"]');
+      row?.scrollIntoView({block:'center'});
+      row?.focus({preventScroll:true});
+    });
   }
 
   async _fetchCameraHistory(camId) {
@@ -403,6 +426,8 @@ class CamerasDashboardCard extends HTMLElement {
       head.hidden = !this._detailCamId;
       head.querySelector('[data-role="detail-name"]').textContent = this._camMap?.[this._detailCamId]?.name || '';
     }
+    const history = root.getElementById('camera-history');
+    if (history) history.replaceChildren();
     const timeline = root.getElementById('camera-timeline');
     if (timeline) {
       timeline.hidden = !this._detailCamId;
@@ -482,11 +507,18 @@ class CamerasDashboardCard extends HTMLElement {
       root.querySelector('[data-timeline-older]').onclick = () => this._stepTimeline(-1);
     }
     this._paintTimeline();
+    this._renderHistory();
   }
 
   _paintTimeline() {
     const root = this.shadowRoot.getElementById('camera-timeline');
     if (!root || !this._detailCamId) return;
+    const history = this.shadowRoot.getElementById('camera-history');
+    const previous = history.querySelector('[aria-current="true"]');
+    if (previous?.dataset.evId !== this._modalEventId) {
+      previous?.removeAttribute('aria-current');
+      if (this._modalEventId) history.querySelector('[data-ev-id="' + CSS.escape(this._modalEventId) + '"]')?.setAttribute('aria-current','true');
+    }
     const track = root.querySelector('.timeline-track');
     if (!track) return;
     const time = this._timelineTime;
@@ -1210,6 +1242,48 @@ class CamerasDashboardCard extends HTMLElement {
         .camera-detail:has([data-role="live-slot"] img) .player-bar:has([data-action="more-info"]) { display:flex; }
         .camera-detail .player-group .primary { color:#0d9488; }
         @media(max-width:360px){.camera-detail #detail-head {padding:5px;} .camera-detail .timeline-head strong{font-size:.78rem;}}
+        .wrap { --feed-line:var(--divider-color,#dae2e8); --feed-muted:var(--secondary-text-color,#536575); }
+        .filters[hidden], #camera-history:empty {display:none}
+        #camera-history {order:5;padding:8px 12px 20px}
+        .feed-heading,.feed-tools,.feed-summary,.feed-item,.layouts {display:flex; align-items:center;}
+        .feed-heading,.feed-tools,.feed-summary {justify-content:space-between;gap:6px;}
+        .feed-heading strong {font-size:1.04rem}
+        .feed-summary {font-size:.86rem;color:var(--feed-muted);min-height:36px}
+        .layouts {padding:3px;background:var(--secondary-background-color,#edf2f5);border-radius:12px}
+        .feed-open,.feed-star,.link,.layouts button {background:none;border:0;font:inherit;color:inherit;cursor:pointer;}
+        .layouts button,.link {min-height:40px;font-weight:600;font-size:.9rem;padding:0 16px;border-radius:9px}
+        .layouts [aria-pressed=true] {background:var(--card-background-color,#fff);box-shadow:0 1px 4px #0002}
+        .link {color:var(--primary-color,#007d87);padding:0 4px}
+        .feed-day {font-size:.93rem;margin:16px 0 4px;line-height:1.8}
+        .feed-item {border-bottom:1px solid var(--feed-line);min-width:0}
+        .feed-item:has([aria-current=true]), .feed-item:hover {background:color-mix(in srgb,var(--primary-color,#008577) 9%,transparent)}
+        .feed-open {display:grid;flex:1;min-width:0;grid-template-columns:96px minmax(0,1fr) auto;gap:14px;text-align:left;align-items:center;padding:9px 4px;}
+        .feed-image {display:grid;place-items:center;background:var(--secondary-background-color,#e3ebef);width:100%;aspect-ratio:1.65;overflow:hidden;border-radius:8px}
+        .feed-image img {width:100%;height:100%;object-fit:cover;min-height:0}
+        .feed-copy,.feed-clock {display:grid;gap:5px;min-width:0;font-size:.96rem}
+        .feed-copy > *, .feed-clock > * {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        .feed-clock {text-align:right;font-size:.88rem;font-variant-numeric:tabular-nums}
+        .feed-copy span,.feed-clock span {font-size:.82rem;color:var(--feed-muted)}
+        .feed-star {width:46px;min-height:52px;font-size:1.45rem;color:var(--feed-muted)}
+        .feed-star[aria-pressed=true] {color:#dd9200}
+        .more {margin:16px auto;display:block}
+        .recent-strip {display:flex;gap:10px;overflow:auto;scroll-snap-type:x proximity;padding-bottom:12px;}
+        .recent-strip .feed-item {flex:1 0 274px;scroll-snap-align:start;border:1px solid var(--feed-line);border-radius:12px;padding:0 6px;}
+        .recent-strip .feed-open {grid-template-columns:68px minmax(0,1fr) auto;gap:8px}
+        @media(max-width:600px){
+          .feed-open {grid-template-columns:72px minmax(0,1fr) auto;gap:8px;padding:9px 1px}
+          .feed-clock {font-size:.8rem}
+          .feed-star {width:40px}
+          .feed-copy {font-size:.91rem}
+          .feed-copy span,.feed-clock span {font-size:.77rem}
+          .recent-strip .feed-item {flex:0 0 min(92%,325px)}
+          .topbar {padding:8px;gap:5px}
+          .brand,.actions {justify-content:space-between;width:100%;gap:4px}
+          .tab-btn {min-height:38px;padding:5px 8px;font-size:.84rem}
+          .cam-body {flex-wrap:wrap}
+          .cam-btns .btn {padding:8px}
+        }
+
       </style>
       <div class="wrap">
         <div class="topbar">
@@ -1217,7 +1291,7 @@ class CamerasDashboardCard extends HTMLElement {
             <div class="title">Cameras</div>
             <div class="tabs">
               <button class="tab-btn active" id="tab-live">Watch live</button>
-              <button class="tab-btn" id="tab-events">Recorded events <span class="count-badge" id="events-count">0</span></button>
+              <button class="tab-btn" id="tab-events">Events <span class="count-badge" id="events-count">0</span></button>
             </div>
           </div>
           <div class="actions">
@@ -1226,12 +1300,13 @@ class CamerasDashboardCard extends HTMLElement {
           </div>
         </div>
         <div id="detail-head" hidden>
-          <button class="btn" data-detail-back aria-label="Back to cameras">← Cameras</button>
+          <button class="btn" data-detail-back aria-label="Back to cameras">← Back</button>
           <strong data-role="detail-name"></strong>
           <span class="player-kind" data-role="detail-kind">LIVE</span>
         </div>
         <div id="player-root"></div>
         <div id="camera-timeline" hidden></div>
+        <section id="camera-history"></section>
         <div id="main"></div>
       </div>
     `;
@@ -1261,7 +1336,7 @@ class CamerasDashboardCard extends HTMLElement {
 
   _updateTabCounts() {
     const badge = this.shadowRoot?.getElementById('events-count');
-    if (badge) badge.textContent = String(this._events.length);
+    if (badge) badge.textContent = String(this._events.length) + (this._events.length >= this._eventLimit ? '+' : '');
   }
 
   _updateHeaderAndLive() {
@@ -1445,8 +1520,67 @@ class CamerasDashboardCard extends HTMLElement {
     }
   }
 
+  _rows(events, compact = false) {
+    let day = '';
+    return events.map(ev => {
+      const key = dayKey(ev.start_time);
+      const heading = !compact && key !== day ? `<h3 class="feed-day">${esc(dayGroupLabel(ev.start_time))}</h3>` : '';
+      day = key;
+      const saved = Boolean(ev.retain_indefinitely);
+      const thumb = '/api/frigate/notifications/' + encodeURIComponent(ev.id) + '/thumbnail.jpg';
+      const time = formatTimeShort(ev.start_time);
+      const label = titleCase(ev.label);
+      const camera = this._cameraName(ev.camera);
+      const length = ev.has_clip === false ? 'Snapshot' : formatDuration(ev.start_time, ev.end_time);
+      return `${heading}<div class="feed-item">
+        <button class="feed-open" data-ev-id="${esc(ev.id)}" ${ev.id === this._modalEventId ? 'aria-current="true"' : ''}>
+          <span class="feed-image"><img loading="lazy" alt="" src="${esc(thumb)}" onerror="this.hidden=true" /></span>
+          <span class="feed-copy"><strong>${esc(label)}</strong><span>${esc(camera)}</span></span>
+          <span class="feed-clock"><strong>${esc(compact ? formatRelative(ev.start_time) : time)}</strong><span>${esc(length)}</span></span>
+        </button>
+        ${compact ? '' : `<button class="feed-star" data-star-id="${esc(ev.id)}" aria-pressed="${saved}" aria-label="${saved ? 'Unsave' : 'Save'} ${esc(label)} at ${esc(time)}">${saved ? '★' : '☆'}</button>`}
+      </div>`;
+    }).join('');
+  }
+
+  _renderRecent(main) {
+    const root = main.querySelector('.recent');
+    if (!root) return;
+    const left = root.querySelector('.recent-strip')?.scrollLeft || 0;
+    root.innerHTML = `<div class="feed-heading"><strong>Recent events</strong><button class="link">See all →</button></div>
+      <div class="recent-strip">${this._rows(this._recent,true) || esc(this._error || (this._loading ? 'Loading…' : 'No events in the last 7 days'))}</div>`;
+    root.querySelector('.recent-strip').scrollLeft = left;
+    root.querySelector('.link').onclick = () => this._openCameraEvents('all');
+    root.querySelectorAll('[data-ev-id]').forEach(btn => btn.onclick = () => {
+      const event = this._recent.find(item => item.id === btn.dataset.evId);
+      if (event) this._openCameraDetail(event.camera,event);
+    });
+  }
+
+  _renderHistory() {
+    const root = this.shadowRoot.getElementById('camera-history');
+    if (!root || !this._detailCamId) return;
+    const events = this._events.filter(ev => ev.camera === this._detailCamId);
+    root.innerHTML = `<div class="feed-heading"><strong>Camera events</strong><button class="link">View all →</button></div>
+      ${this._rows(events) || esc(this._historyError || (this._historyLoading ? 'Loading…' : 'No events in the last 24 hours'))}`;
+    root.querySelector('.link').onclick = () => {
+      const cam = this._detailCamId;
+      this._historyRequest = null;
+      this._detailCamId = null;
+      this._setDetailLayout();
+      this._tab = 'live';
+      this._openCameraEvents(cam);
+    };
+    root.querySelectorAll('[data-ev-id]').forEach(btn => btn.onclick = () => {
+      this._playTimelineEvent(btn.dataset.evId);
+      this.shadowRoot.querySelector('.wrap').scrollIntoView({block:'start'});
+    });
+    root.querySelectorAll('[data-star-id]').forEach(btn => btn.onclick = () => this._toggleRetain(btn.dataset.starId));
+  }
+
   _renderLiveView(main) {
     if (main.querySelector('.cam-grid')) {
+      this._renderRecent(main);
       this._observeGridStreams();
       return;
     }
@@ -1477,7 +1611,8 @@ class CamerasDashboardCard extends HTMLElement {
                 <div class="cam-sub" id="last-${esc(cam.id)}">${esc(lastText)}</div>
               </div>
               <div class="cam-btns">
-                <button class="btn primary" data-live-cam="${esc(cam.id)}">Open camera</button>
+                <button class="btn" data-events-cam="${esc(cam.id)}">Events</button>
+                <button class="btn primary" data-live-cam="${esc(cam.id)}">Live</button>
 
               </div>
             </div>
@@ -1486,7 +1621,8 @@ class CamerasDashboardCard extends HTMLElement {
       })
       .join('');
 
-    main.innerHTML = `<div class="cam-grid">${cardsHtml}</div>`;
+    main.innerHTML = `<section class="recent"></section><div class="cam-grid">${cardsHtml}</div>`;
+    this._renderRecent(main);
 
     main.querySelectorAll('[data-live-cam]').forEach((el) => {
       el.addEventListener('click', e => { e.stopPropagation(); this._openCameraDetail(el.dataset.liveCam); });
@@ -1539,7 +1675,7 @@ class CamerasDashboardCard extends HTMLElement {
         groups[groups.length - 1].items.push(ev);
       }
 
-      bodyHtml += groups
+      bodyHtml += this._eventLayout === 'list' ? this._rows(this._events) : groups
         .map((g) => {
           const cards = g.items
             .map((ev) => {
@@ -1574,13 +1710,35 @@ class CamerasDashboardCard extends HTMLElement {
     }
 
     main.innerHTML = `
-      <div class="filters">
+      <div class="feed-tools">
+        <div class="layouts">${['list','grid'].map(mode => `<button data-layout="${mode}" aria-pressed="${mode === this._eventLayout}">${titleCase(mode)}</button>`).join('')}</div>
+        <button class="btn" data-filters aria-expanded="${Boolean(this._filtersOpen)}">Filters${[this._camFilter !== 'all',this._labelFilter !== 'all',this._rangeFilter !== '7d'].filter(Boolean).length ? ' •' : ''}</button>
+      </div>
+      <div class="filters" ${this._filtersOpen ? '' : 'hidden'}>
         <div class="filter-row"><span class="filter-label">Camera</span>${camChips}</div>
         <div class="filter-row"><span class="filter-label">Type</span>${labelChips}</div>
         <div class="filter-row"><span class="filter-label">Range</span>${rangeChips}</div>
       </div>
+      <div class="feed-summary">${esc([this._camFilter === 'all' ? 'All cameras' : this._cameraName(this._camFilter),this._labelFilter === 'all' ? 'All types' : titleCase(this._labelFilter),RANGE_OPTIONS.find(r => r.id === this._rangeFilter)?.name].join(' · '))}
+        ${this._camFilter !== 'all' || this._labelFilter !== 'all' || this._rangeFilter !== '7d' ? '<button class="link" data-reset>Clear</button>' : ''}</div>
       ${bodyHtml}
+      ${!this._error && this._events.length >= this._eventLimit && this._eventLimit < 400 ? '<button class="btn more" data-more>Show older events</button>' : ''}
     `;
+    main.querySelector('[data-more]')?.addEventListener('click', () => { this._eventLimit += 80; this._fetchEvents(true); });
+    main.querySelector('[data-reset]')?.addEventListener('click', () => {
+      this._camFilter = this._labelFilter = 'all';
+      this._rangeFilter = '7d';
+      this._fetchEvents();
+    });
+    main.querySelector('[data-filters]').onclick = e => {
+      this._filtersOpen = !this._filtersOpen;
+      main.querySelector('.filters').hidden = !this._filtersOpen;
+      e.currentTarget.setAttribute('aria-expanded', String(this._filtersOpen));
+    };
+    main.querySelectorAll('[data-layout]').forEach(btn => btn.onclick = () => {
+      this._eventLayout = btn.dataset.layout;
+      this._renderMain();
+    });
 
     main.querySelectorAll('[data-filter-cam]').forEach((btn) => {
       btn.addEventListener('click', () => {
