@@ -115,6 +115,8 @@ class CamerasDashboardCard extends HTMLElement {
         if (this._modalEventId || this._liveCamId) {
           this._closeModals();
         }
+      } else if (e.composedPath().some(el => ['INPUT', 'VIDEO', 'BUTTON'].includes(el.tagName) || el.isContentEditable)) {
+        return;
       } else if (this._modalEventId && e.key === 'ArrowLeft') {
         this._stepModal(-1);
       } else if (this._modalEventId && e.key === 'ArrowRight') {
@@ -181,6 +183,12 @@ class CamerasDashboardCard extends HTMLElement {
     if (key !== this._lastStateKey) {
       this._lastStateKey = key;
       this._updateHeaderAndLive();
+      if (this._liveCamId) {
+        const state = hass.states[this._camMap[this._liveCamId]?.entity];
+        const available = state && !['unavailable', 'unknown', 'off'].includes(state.state);
+        const offline = this.shadowRoot.querySelector('[data-role="live-slot"] .thumb-fallback');
+        if (!!available === !!offline) this._renderLivePlayer();
+      }
     }
   }
 
@@ -203,6 +211,7 @@ class CamerasDashboardCard extends HTMLElement {
 
   async _fetchEvents() {
     if (!this._hass || !this.config) return;
+    const request = this._eventRequest = Symbol();
     this._loading = true;
     this._error = '';
     this._renderMain();
@@ -229,6 +238,7 @@ class CamerasDashboardCard extends HTMLElement {
 
     try {
       const res = await this._hass.callWS(msg);
+      if (request !== this._eventRequest) return;
       const list = typeof res === 'string' ? JSON.parse(res) : Array.isArray(res) ? res : [];
       this._events = list;
 
@@ -244,8 +254,10 @@ class CamerasDashboardCard extends HTMLElement {
         this._updateLiveLastLabels();
       }
     } catch (err) {
+      if (request !== this._eventRequest) return;
       this._error = err?.message || 'Could not load recorded events from Frigate.';
     } finally {
+      if (request !== this._eventRequest) return;
       this._loading = false;
       this._updateTabCounts();
       this._renderMain();
@@ -265,16 +277,19 @@ class CamerasDashboardCard extends HTMLElement {
         event_id: eventId,
         retain: nextRetain,
       });
-      this._events[idx] = { ...ev, retain_indefinitely: nextRetain };
+      const current = this._events.find(e => e.id === eventId);
+      if (current) current.retain_indefinitely = nextRetain;
       if (this._rangeFilter === 'saved' && !nextRetain) {
         this._events = this._events.filter((e) => e.id !== eventId);
         if (this._modalEventId === eventId) {
-          this._modalEventId = null;
+          this._closePlayer();
         }
       }
       this._renderMain();
-      if (this._modalEventId) {
-        this._renderEventPlayer();
+      const save = this.shadowRoot?.querySelector('[data-action="save"]');
+      if (save && this._modalEventId === eventId) {
+        save.textContent = nextRetain ? '★ Saved Forever' : '☆ Save Forever';
+        save.classList.toggle('primary', nextRetain);
       }
     } catch (err) {
       this._error = err?.message || 'Failed to update saved state.';
@@ -314,12 +329,17 @@ class CamerasDashboardCard extends HTMLElement {
   }
 
   _openLivePlayer(camId) {
+    this._closePlayer();
+    this._tab = 'live';
+    this._updateTabButtons();
+    this._renderMain();
     this._modalEventId = null;
     this._liveCamId = camId;
     this._renderLivePlayer();
   }
 
   _closePlayer() {
+    this.shadowRoot?.querySelector('.ev-card[aria-current]')?.removeAttribute('aria-current');
     this._modalEventId = null;
     this._liveCamId = null;
     const playerRoot = this.shadowRoot?.getElementById('player-root');
@@ -765,6 +785,52 @@ class CamerasDashboardCard extends HTMLElement {
           gap: 8px;
           align-items: center;
         }
+        .seek-controls {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          padding: 10px 14px;
+          color: var(--primary-text-color);
+        }
+        .seek-controls input {
+          flex: 1;
+          min-width: 40px;
+          accent-color: #38bdf8;
+          cursor: pointer;
+        }
+        .seek-controls[hidden] { display: none; }
+        .seek-controls time {
+          font-variant-numeric: tabular-nums;
+          font-size: 0.85rem;
+        }
+        .seek-controls .btn, .player-bar .btn {
+          min-height: 40px;
+        }
+        .player-kind {
+          display: inline-block;
+          font-size: 0.7rem;
+          font-weight: 700;
+          letter-spacing: 0.06em;
+          padding: 4px 8px;
+          border-radius: 6px;
+          background: #854d0e;
+          color: #fff;
+        }
+        .player-kind.is-live { background: #b91c1c; }
+        .player-kind.is-still { background: #475569; }
+        .player-title { margin: 5px 0 2px; }
+        .player-head .btn { white-space: nowrap; }
+        .seek-controls input { height: 40px; margin: 0; touch-action: pan-y; }
+        .event-nav { order: -1; }
+        .ev-card[aria-current] { outline: 3px solid var(--primary-color, #0284c7); }
+        @media (max-width: 650px) {
+          .seek-controls { display: grid; grid-template-columns: auto 1fr auto; padding: 0 12px 8px; gap: 0 6px; }
+          .seek-controls input { grid-column: 1 / -1; grid-row: 1; width: 100%; }
+          .seek-controls time { text-align: center; }
+          .event-nav { width: 100%; }
+          .event-nav .btn { flex: 1; padding-inline: 4px; white-space: nowrap; }
+          .player-bar { padding: 8px; }
+        }
         @media (max-width: 600px) {
           .wrap { padding: 8px 8px 28px; }
           .cam-grid { grid-template-columns: 1fr; }
@@ -777,8 +843,8 @@ class CamerasDashboardCard extends HTMLElement {
           <div class="brand">
             <div class="title">Cameras</div>
             <div class="tabs">
-              <button class="tab-btn active" id="tab-live">Live</button>
-              <button class="tab-btn" id="tab-events">Events <span class="count-badge" id="events-count">0</span></button>
+              <button class="tab-btn active" id="tab-live">Watch live</button>
+              <button class="tab-btn" id="tab-events">Recorded events <span class="count-badge" id="events-count">0</span></button>
             </div>
           </div>
           <div class="actions">
@@ -838,9 +904,9 @@ class CamerasDashboardCard extends HTMLElement {
       const chip = this.shadowRoot?.getElementById(`status-${cam.id}`);
       if (!chip) continue;
       const st = this._hass.states[cam.entity];
-      const online = st && st.state !== 'unavailable' && st.state !== 'unknown';
+      const online = st && st.state !== 'unavailable' && st.state !== 'unknown' && st.state !== 'off';
       chip.className = `status-chip ${online ? 'live' : ''}`;
-      chip.innerHTML = `<span class="dot"></span>${online ? 'Live' : 'Off / Idle'}`;
+      chip.innerHTML = `<span class="dot"></span>${online ? 'Preview' : 'Off / Idle'}`;
     }
   }
 
@@ -884,7 +950,7 @@ class CamerasDashboardCard extends HTMLElement {
     const cardsHtml = this.config.cameras
       .map((cam) => {
         const st = this._hass?.states?.[cam.entity];
-        const online = st && st.state !== 'unavailable' && st.state !== 'unknown';
+        const online = st && st.state !== 'unavailable' && st.state !== 'unknown' && st.state !== 'off';
         const pic = st?.attributes?.entity_picture;
         const src = pic ? `${pic}${pic.includes('?') ? '&' : '?'}_t=${this._snapshotTick}` : '';
         const lastEv = this._lastByCamera[cam.id];
@@ -897,7 +963,7 @@ class CamerasDashboardCard extends HTMLElement {
             <div class="thumb-wrap" data-live-cam="${esc(cam.id)}">
               ${src ? `<img id="img-${esc(cam.id)}" src="${esc(src)}" alt="${esc(cam.name)}" />` : `<div class="thumb-fallback">Camera offline</div>`}
               <div class="status-chip ${online ? 'live' : ''}" id="status-${esc(cam.id)}">
-                <span class="dot"></span>${online ? 'Live' : 'Off / Idle'}
+                <span class="dot"></span>${online ? 'Preview' : 'Off / Idle'}
               </div>
             </div>
             <div class="cam-body">
@@ -1012,18 +1078,21 @@ class CamerasDashboardCard extends HTMLElement {
 
     main.querySelectorAll('[data-filter-cam]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        this._closePlayer();
         this._camFilter = btn.dataset.filterCam;
         this._fetchEvents();
       });
     });
     main.querySelectorAll('[data-filter-label]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        this._closePlayer();
         this._labelFilter = btn.dataset.filterLabel;
         this._fetchEvents();
       });
     });
     main.querySelectorAll('[data-filter-range]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        this._closePlayer();
         this._rangeFilter = btn.dataset.filterRange;
         this._fetchEvents();
       });
@@ -1035,6 +1104,7 @@ class CamerasDashboardCard extends HTMLElement {
       });
     });
     main.querySelectorAll('[data-ev-id]').forEach((card) => {
+      if (card.dataset.evId === this._modalEventId) card.setAttribute('aria-current', 'true');
       card.addEventListener('click', () => this._openEventPlayer(card.dataset.evId));
     });
   }
@@ -1052,6 +1122,8 @@ class CamerasDashboardCard extends HTMLElement {
       } catch (_) {}
     });
 
+    this.shadowRoot.querySelectorAll('[data-ev-id]').forEach(card =>
+      card.dataset.evId === this._modalEventId ? card.setAttribute('aria-current','true') : card.removeAttribute('aria-current'));
     const ev = this._events[idx];
     const camName = this._cameraName(ev.camera);
     const label = titleCase(ev.label);
@@ -1075,21 +1147,31 @@ class CamerasDashboardCard extends HTMLElement {
       <div class="inline-player" role="region" aria-label="Recorded event player">
         <div class="player-head">
           <div>
+            <span class="player-kind">${this._modalMode === 'video' ? 'RECORDED' : 'SNAPSHOT'}</span>
+            <span class="player-sub">Event ${idx + 1} of ${this._events.length}</span>
             <div class="player-title">${esc(camName)} — ${esc(label)}</div>
             <div class="player-sub">${esc(when)} · ${esc(formatDuration(ev.start_time, ev.end_time))}</div>
           </div>
           <button class="btn" data-action="close">✕ Close</button>
         </div>
         <div class="player-media" data-role="media"></div>
+        ${this._modalMode === 'video' && ev.has_clip !== false ? `
+          <div class="seek-controls" hidden>
+            <button class="btn" data-action="back5" aria-label="Back 5 seconds">−5s</button>
+            <input type="range" min="0" max="1" step="0.1" value="0" aria-label="Seek recording">
+            <time data-role="position">0:00</time>
+            <button class="btn" data-action="forward5" aria-label="Forward 5 seconds">+5s</button>
+          </div>` : ''}
         <div class="player-bar">
           <div class="player-group">
             <button class="btn ${saved ? 'primary' : ''}" data-action="save">${saved ? '★ Saved Forever' : '☆ Save Forever'}</button>
-            <a class="btn" href="${esc(mp4Url)}" download="frigate-${esc(ev.camera)}-${esc(ev.id)}.mp4">Download MP4</a>
+            ${ev.has_clip !== false ? `<a class="btn" href="${esc(mp4Url)}" download="frigate-${esc(ev.camera)}-${esc(ev.id)}.mp4">Download MP4</a>` : ''}
             ${ev.has_clip !== false ? `<button class="btn" data-action="mode">${this._modalMode === 'video' ? 'Snapshot' : 'Video Clip'}</button>` : ''}
           </div>
-          <div class="player-group">
-            <button class="btn" data-action="prev" ${hasPrev ? '' : 'disabled'}>← Prev</button>
-            <button class="btn" data-action="next" ${hasNext ? '' : 'disabled'}>Next →</button>
+          <div class="player-group event-nav">
+            <button class="btn" data-action="prev" ${hasPrev ? '' : 'disabled'}>← Newer</button>
+            <button class="btn" data-action="next" ${hasNext ? '' : 'disabled'}>Older →</button>
+            <button class="btn primary" data-action="go-live">Go live</button>
           </div>
         </div>
       </div>
@@ -1117,6 +1199,7 @@ class CamerasDashboardCard extends HTMLElement {
           video.load?.();
           return;
         }
+        controls.hidden = true;
         mediaSlot.innerHTML = `
           <div class="player-msg">
             <div>Video preview could not play in this browser.</div>
@@ -1133,6 +1216,32 @@ class CamerasDashboardCard extends HTMLElement {
       });
 
       mediaSlot.appendChild(video);
+      const controls = playerRoot.querySelector('.seek-controls');
+      const range = controls.querySelector('input');
+      const position = controls.querySelector('time');
+      const formatPosition = seconds => {
+        const n = Math.max(0, Math.floor(seconds || 0));
+        return `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`;
+      };
+      const sync = () => {
+        const ready = Number.isFinite(video.duration) && video.duration > 0;
+        controls.hidden = !ready;
+        if (!ready) return;
+        range.max = String(video.duration);
+        range.value = String(video.currentTime);
+        position.textContent = `${formatPosition(video.currentTime)} / ${formatPosition(video.duration)}`;
+      };
+      const seek = seconds => {
+        if (!Number.isFinite(video.duration)) return;
+        video.currentTime = Math.min(video.duration, Math.max(0, seconds));
+        sync();
+      };
+      video.addEventListener('loadedmetadata', sync);
+      video.addEventListener('durationchange', sync);
+      video.addEventListener('timeupdate', sync);
+      range.addEventListener('input', () => seek(Number(range.value)));
+      controls.querySelector('[data-action="back5"]').addEventListener('click', () => seek(video.currentTime - 5));
+      controls.querySelector('[data-action="forward5"]').addEventListener('click', () => seek(video.currentTime + 5));
     } else {
       const img = document.createElement('img');
       img.src = previewUrl;
@@ -1154,6 +1263,7 @@ class CamerasDashboardCard extends HTMLElement {
     });
     playerRoot.querySelector('[data-action="prev"]')?.addEventListener('click', () => this._stepModal(-1));
     playerRoot.querySelector('[data-action="next"]')?.addEventListener('click', () => this._stepModal(1));
+    playerRoot.querySelector('[data-action="go-live"]')?.addEventListener('click', () => this._openLivePlayer(ev.camera));
     playerRoot.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
   }
 
@@ -1162,13 +1272,17 @@ class CamerasDashboardCard extends HTMLElement {
     const cam = this._camMap?.[this._liveCamId];
     if (!playerRoot || !cam || !this._hass) return;
     const stateObj = this._hass.states[cam.entity];
+    const online = stateObj && !['unavailable', 'unknown', 'off'].includes(stateObj.state);
+    const streaming = online && customElements.get('ha-camera-stream');
+    const still = online && stateObj.attributes?.entity_picture;
 
     playerRoot.innerHTML = `
       <div class="inline-player" role="region" aria-label="Live camera player">
         <div class="player-head">
           <div>
-            <div class="player-title">${esc(cam.name)} — Live</div>
-            <div class="player-sub">Streaming via Home Assistant</div>
+            <span class="player-kind ${streaming ? 'is-live' : 'is-still'}">${streaming ? 'LIVE' : still ? 'PREVIEW' : 'OFFLINE'}</span>
+            <div class="player-title">${esc(cam.name)}</div>
+            <div class="player-sub">${streaming ? 'Live stream via Home Assistant' : still ? 'Still image · Open camera for live video' : 'Stream unavailable'}</div>
           </div>
           <button class="btn" data-action="close">✕ Close</button>
         </div>
@@ -1176,7 +1290,7 @@ class CamerasDashboardCard extends HTMLElement {
         <div class="player-bar">
           <div class="player-group">
             <button class="btn" data-action="events">View ${esc(cam.name)} Events</button>
-            <button class="btn" data-action="more-info">HA Camera Popup</button>
+            <button class="btn" data-action="more-info">Open camera</button>
           </div>
           <button class="btn" data-action="close-2">Close</button>
         </div>
@@ -1184,14 +1298,14 @@ class CamerasDashboardCard extends HTMLElement {
     `;
 
     const slot = playerRoot.querySelector('[data-role="live-slot"]');
-    if (stateObj && customElements.get('ha-camera-stream')) {
+    if (streaming) {
       const stream = document.createElement('ha-camera-stream');
       stream.hass = this._hass;
       stream.stateObj = stateObj;
       stream.controls = true;
       stream.muted = true;
       slot.appendChild(stream);
-    } else if (stateObj?.attributes?.entity_picture) {
+    } else if (still) {
       const img = document.createElement('img');
       img.src = stateObj.attributes.entity_picture;
       img.alt = cam.name;
