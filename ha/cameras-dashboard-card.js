@@ -1052,7 +1052,17 @@ class CamerasDashboardCard extends HTMLElement {
           font-size: 0.8rem;
           color: var(--secondary-text-color);
         }
+        .clip-loading {
+          position:absolute; inset:0; display:grid; place-items:center; background:#111a22;
+        }
+        .clip-loading img {position:absolute; inset:0; opacity:.75}
+        .clip-loading button {
+          position:relative; padding:12px 18px; color:white; background:#111b26e8;
+          border:1px solid #ffffff66; border-radius:24px; font:inherit; cursor:pointer;
+        }
+        .clip-loading[hidden] {display:none}
         .player-media {
+          position:relative;
           background: #000;
           width: 100%;
           aspect-ratio: 16 / 9;
@@ -1856,71 +1866,122 @@ class CamerasDashboardCard extends HTMLElement {
       const supportsNativeHls = Boolean(
         video.canPlayType && video.canPlayType('application/vnd.apple.mpegurl')
       );
-      // HA may return HTTP 200 for a Range request. Chrome then reports
-      // a zero-length seekable window. A local object URL supports seeking.
-      const controller = new AbortController();
-      let objectUrl;
-      video.releaseClip = () => {
-        controller.abort();
-        if (objectUrl) URL.revokeObjectURL(objectUrl);
-      };
-      const loadMp4 = async () => {
-        const signal = controller.signal;
-        video.setAttribute('aria-busy', 'true');
-        try {
-          const response = await fetch(mp4Url, { signal });
-          if (!response.ok) throw Error('Clip unavailable');
-          const reader = response.body.getReader();
-          const chunks = [];
-          let bytes = 0;
-          while (!signal.aborted) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            bytes += value.byteLength;
-            if (bytes > 64 * 1024 * 1024) {
-              await reader.cancel();
-              if (!signal.aborted) video.src = mp4Url;
-              return;
-            }
-            chunks.push(value);
-          }
-          if (signal.aborted) return;
-          objectUrl = URL.createObjectURL(new Blob(chunks, { type: 'video/mp4' }));
-          video.src = objectUrl;
-        } catch {
-          if (!signal.aborted) video.src = mp4Url;
-        } finally {
-          video.removeAttribute('aria-busy');
-        }
-      };
-      if (supportsNativeHls) video.src = hlsUrl;
-      else loadMp4();
-
-      let triedFallback = false;
-      video.addEventListener('error', () => {
-        if (!triedFallback && video.src.includes('master.m3u8')) {
-          triedFallback = true;
-          loadMp4();
-          return;
-        }
-        controls.hidden = true;
-        mediaSlot.innerHTML = `
-          <div class="player-msg">
-            <div>Video preview could not play in this browser.</div>
-            <div class="player-group">
-              <a class="btn primary" href="${esc(mp4Url)}" target="_blank" rel="noopener">Open MP4</a>
-              <button class="btn" data-action="fallback-snap">View Snapshot</button>
-            </div>
-          </div>
-        `;
-        mediaSlot.querySelector('[data-action="fallback-snap"]')?.addEventListener('click', () => {
-          this._modalMode = 'snapshot';
-          this._renderEventPlayer();
-        });
-      });
-
       mediaSlot.appendChild(video);
       const controls = playerRoot.querySelector('.seek-controls');
+      const cover = document.createElement('div');
+      cover.className = 'clip-loading';
+      cover.innerHTML = `<img alt="" src="${esc(previewUrl)}"><button type="button" disabled>Loading clip…</button>`;
+      mediaSlot.append(cover);
+      cover.querySelector('img').onerror = function () {
+        this.onerror = null;
+        this.src = thumbUrl;
+      };
+      const action = cover.querySelector('button');
+      // A seekable MP4 avoids unreliable HLS metadata and proxy Range responses.
+      // Some WebKit builds only decode the direct URL. Keep HLS for large clips.
+      const sources = ['buffer', 'direct', ...(supportsNativeHls ? ['hls'] : [])];
+      let attempt = 0, timer, controller, objectUrl, released = false;
+      let resume = this._pendingSeek || 0;
+      this._pendingSeek = null;
+      const clearSource = () => {
+        clearTimeout(timer);
+        controller?.abort();
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
+        objectUrl = null;
+      };
+      video.releaseClip = () => {
+        released = true;
+        ++attempt;
+        clearSource();
+      };
+      const next = async () => {
+        if (released) return;
+        const token = ++attempt;
+        clearSource();
+        const source = sources.shift();
+        controls.hidden = true;
+        cover.hidden = false;
+        action.disabled = true;
+        action.textContent = token === 1 ? 'Loading clip…' : 'Trying another format…';
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+        if (!source) {
+          action.textContent = 'Video unavailable · Retry';
+          action.disabled = false;
+          action.onclick = () => this._renderEventPlayer();
+          const kind = playerRoot.querySelector('.player-kind');
+          if (kind) kind.textContent = 'SNAPSHOT';
+          this._paintTimeline();
+          return;
+        }
+        controller = new AbortController();
+        const {signal} = controller;
+        const arm = () => {
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            if (!signal.aborted && !video.ended) next();
+          }, 10000);
+        };
+        arm();
+        let src = source === 'hls' ? hlsUrl : mp4Url;
+        if (source === 'buffer') {
+          try {
+            const response = await fetch(mp4Url, {signal});
+            if (!response.ok) {
+              if ([400,404,410].includes(response.status)) sources.splice(0,1);
+              throw Error('No MP4');
+            }
+            const reader = response.body.getReader();
+            const chunks = [];
+            let bytes = 0;
+            while (!signal.aborted) {
+              const {done,value} = await reader.read();
+              if (done) break;
+              bytes += value.byteLength;
+              if (bytes > 64 * 1024 * 1024) {
+                if (supportsNativeHls) sources.reverse();
+                return next();
+              }
+              chunks.push(value);
+            }
+            if (signal.aborted) return;
+            src = objectUrl = URL.createObjectURL(new Blob(chunks,{type:'video/mp4'}));
+          } catch {
+            if (!signal.aborted) return next();
+            return;
+          }
+        }
+        if (signal.aborted || token !== attempt) return;
+        const listen = (name,fn) => video.addEventListener(name,fn,{signal});
+        listen('error',next);
+        listen('loadedmetadata', () => {
+          if (resume && Number.isFinite(video.duration) && video.duration > 0)
+            video.currentTime = Math.min(resume, Math.max(0, video.duration - 0.1));
+        });
+        listen('waiting', () => { if (!video.paused) arm(); });
+        listen('pause', () => { if (cover.hidden) clearTimeout(timer); });
+        listen('timeupdate', () => {
+          if (video.currentTime > 0 && video.videoWidth && video.readyState >= 2) {
+            resume = video.currentTime;
+            cover.hidden = true;
+            clearTimeout(timer);
+          }
+        });
+        const play = () => {
+          arm();
+          video.play().catch(err => {
+            if (signal.aborted || err.name === 'AbortError') return;
+            if (err.name !== 'NotAllowedError') return next();
+            clearTimeout(timer);
+            action.textContent = '▶ Tap to play';
+            action.disabled = false;
+            action.onclick = play;
+          });
+        };
+        video.src = src;
+        play();
+      };
       const range = controls.querySelector('input');
       const position = controls.querySelector('time');
       const formatPosition = seconds => {
@@ -1944,11 +2005,6 @@ class CamerasDashboardCard extends HTMLElement {
       video.addEventListener('durationchange', sync);
       video.addEventListener('timeupdate', sync);
       if (this._detailCamId) {
-        const offset = this._pendingSeek || 0;
-        this._pendingSeek = null;
-        video.addEventListener('loadedmetadata', () => {
-          if (offset && Number.isFinite(video.duration)) video.currentTime = Math.min(offset, video.duration);
-        }, { once: true });
         let lastSecond = -1;
         video.addEventListener('timeupdate', () => {
           if (this._timelineDragging || this._modalEventId !== ev.id) return;
@@ -1962,6 +2018,7 @@ class CamerasDashboardCard extends HTMLElement {
       range.addEventListener('input', () => seek(Number(range.value)));
       controls.querySelector('[data-action="back5"]').addEventListener('click', () => seek(video.currentTime - 5));
       controls.querySelector('[data-action="forward5"]').addEventListener('click', () => seek(video.currentTime + 5));
+      next();
     } else {
       const img = document.createElement('img');
       img.src = previewUrl;
