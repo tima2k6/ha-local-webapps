@@ -107,11 +107,16 @@ class CamerasDashboardCard extends HTMLElement {
     this._modalEventId = null;
     this._modalMode = 'video'; // 'video' | 'snapshot'
     this._liveCamId = null;
+    this._detailCamId = null;
+    this._timelineTime = Date.now() / 1000;
+    this._timelineScale = 0.4;
+    this._historyRequest = null;
     this._snapshotTick = Date.now();
     this._lastStateKey = '';
     this._initialLoaded = false;
     this._onKeyDown = (e) => {
       if (e.key === 'Escape') {
+        if (this._detailCamId) { this._backToGrid(); return; }
         if (this._modalEventId || this._liveCamId) {
           this._closeModals();
         }
@@ -143,6 +148,11 @@ class CamerasDashboardCard extends HTMLElement {
   connectedCallback() {
     document.addEventListener('keydown', this._onKeyDown);
     this._tickTimer = window.setInterval(() => {
+      if (this._detailCamId && this._liveCamId && !this._timelineDragging && !document.hidden) {
+        this._timelineTime = Date.now() / 1000;
+        this._paintTimeline();
+        if (!this._historyLoading && Date.now() - this._historyUpdated > 60000) this._fetchCameraHistory(this._detailCamId);
+      }
       if (this._tab === 'live' && !this._liveCamId && !this._modalEventId && !document.hidden) {
         this._snapshotTick = Date.now();
         this._refreshLiveThumbnails();
@@ -156,7 +166,12 @@ class CamerasDashboardCard extends HTMLElement {
       clearInterval(this._tickTimer);
       this._tickTimer = null;
     }
+    this._historyRequest = null;
+    this._detailCamId = null;
+    this._setDetailLayout();
     this._closePlayer();
+    this._initialLoaded = false;
+    this._hass = null;
   }
 
   set hass(hass) {
@@ -210,7 +225,7 @@ class CamerasDashboardCard extends HTMLElement {
   }
 
   async _fetchEvents() {
-    if (!this._hass || !this.config) return;
+    if (!this._hass || !this.config || this._detailCamId) return;
     const request = this._eventRequest = Symbol();
     this._loading = true;
     this._error = '';
@@ -279,7 +294,7 @@ class CamerasDashboardCard extends HTMLElement {
       });
       const current = this._events.find(e => e.id === eventId);
       if (current) current.retain_indefinitely = nextRetain;
-      if (this._rangeFilter === 'saved' && !nextRetain) {
+      if (!this._detailCamId && this._rangeFilter === 'saved' && !nextRetain) {
         this._events = this._events.filter((e) => e.id !== eventId);
         if (this._modalEventId === eventId) {
           this._closePlayer();
@@ -312,11 +327,251 @@ class CamerasDashboardCard extends HTMLElement {
   }
 
   _openCameraEvents(camId) {
+    this._openCameraDetail(camId);
+  }
+
+  _openCameraDetail(camId, selected = null) {
+    if (!this._camMap?.[camId]) return;
     this._closePlayer();
-    this._camFilter = camId;
-    this._tab = 'events';
+    this._returnToEvents = this._tab === 'events';
+    this._detailCamId = camId;
+    this._timelineScale = 0.4;
+    this._timelineDragging = false;
+    this._pendingSeek = null;
+    this.shadowRoot.querySelector('.wrap').scrollIntoView({block:'start'});
+    this._eventRequest = null;
+    this._timelineTime = Date.now() / 1000;
+    this._events = selected ? this._events.filter(e => e.camera === camId) : [];
+    this._setDetailLayout();
+    if (selected) this._playTimelineEvent(selected.id);
+    else this._openLivePlayer(camId);
+    this._fetchCameraHistory(camId);
+  }
+
+  _backToGrid() {
+    this._historyRequest = null;
+    this._detailCamId = null;
+    this._closePlayer();
+    this._setDetailLayout();
+    this._tab = this._returnToEvents ? 'events' : 'live';
     this._updateTabButtons();
+    this._events = [];
     this._fetchEvents();
+    this._renderMain();
+  }
+
+  async _fetchCameraHistory(camId) {
+    const token = this._historyRequest = Symbol();
+    this._historyUpdated = Date.now();
+    this._historyLoading = true;
+    this._historyError = '';
+    this._renderTimeline();
+    try {
+      const response = await this._hass.callWS({
+        type: 'frigate/events/get', instance_id: this.config.instance_id,
+        cameras: [camId], after: Math.floor(Date.now() / 1000) - 86400, limit: 200,
+      });
+      if (this._historyRequest !== token || this._detailCamId !== camId) return;
+      const events = typeof response === 'string' ? JSON.parse(response) : response;
+      const selected = this._events.find(e => e.id === this._modalEventId);
+      this._events = Array.isArray(events) ? events.filter(e => e.camera === camId) : [];
+      if (selected && !this._events.some(e => e.id === selected.id)) this._events.push(selected);
+      this._events.sort((a,b) => b.start_time - a.start_time);
+    } catch (error) {
+      if (this._historyRequest !== token) return;
+      this._historyError = error?.message || 'Could not load camera events.';
+    } finally {
+      if (this._historyRequest === token) {
+        this._historyLoading = false;
+        this._renderTimeline();
+      }
+    }
+  }
+
+  _setDetailLayout() {
+    const root = this.shadowRoot;
+    root.querySelector('.wrap')?.classList.toggle('camera-detail', Boolean(this._detailCamId));
+    const head = root.getElementById('detail-head');
+    if (head) {
+      head.hidden = !this._detailCamId;
+      head.querySelector('[data-role="detail-name"]').textContent = this._camMap?.[this._detailCamId]?.name || '';
+    }
+    const timeline = root.getElementById('camera-timeline');
+    if (timeline) {
+      timeline.hidden = !this._detailCamId;
+      if (!this._detailCamId) timeline.innerHTML = '';
+    }
+  }
+
+  _renderTimeline() {
+    const root = this.shadowRoot.getElementById('camera-timeline');
+    if (!root || !this._detailCamId) return;
+    if (!root.firstElementChild) {
+      root.innerHTML = `<div class="timeline-head"><strong>Event timeline</strong>
+        <div class="timeline-nav"><button class="btn" data-timeline-latest>Latest event</button>
+        <button class="btn primary" data-timeline-live>● Go live</button></div></div>
+        <div class="timeline-ruler" tabindex="0" role="slider" aria-label="Timeline time">
+          <div class="timeline-track"></div><div class="timeline-playhead"></div>
+        </div>
+        <div class="timeline-status" aria-live="polite"></div>
+        <div class="timeline-nav"><button class="btn" data-timeline-older>← Older</button>
+          <button class="btn" data-zoom aria-label="Change timeline zoom">Zoom in</button>
+          <button class="btn" data-timeline-newer>Newer →</button></div>`;
+      const ruler = root.querySelector('.timeline-ruler');
+      root.querySelector('[data-zoom]').onclick = e => {
+        this._timelineScale = this._timelineScale === 0.4 ? 4 : 0.4;
+        e.currentTarget.textContent = this._timelineScale === 4 ? 'Zoom out' : 'Zoom in';
+        this._paintTimeline();
+      };
+      let drag = null;
+      let suppressClick = false;
+      ruler.addEventListener('pointerdown', e => {
+        if (e.button !== 0) return;
+        drag = { x: e.clientX, time: this._timelineTime, moved: false };
+      });
+      ruler.addEventListener('pointermove', e => {
+        if (!drag) return;
+        const dx = e.clientX - drag.x;
+        if (Math.abs(dx) > 4) {
+          drag.moved = true;
+          this._timelineDragging = true;
+          ruler.setPointerCapture(e.pointerId);
+        }
+        if (!drag.moved) return;
+        this._timelineTime = Math.min(Date.now() / 1000, Math.max(this._historyStart(), drag.time - dx / this._timelineScale));
+        this._paintTimeline();
+      });
+      const finish = e => {
+        if (!drag) return;
+        const moved = drag.moved;
+        drag = null;
+        this._timelineDragging = false;
+        if (moved) {
+          suppressClick = true;
+          setTimeout(() => { suppressClick = false; }, 0);
+          this._seekTimeline(this._timelineTime);
+        }
+      };
+      ruler.addEventListener('pointerup', finish);
+      ruler.addEventListener('pointercancel', () => { drag = null; this._timelineDragging = false; });
+      ruler.addEventListener('click', e => {
+        if (suppressClick) { suppressClick = false; return; }
+        const marker = e.target.closest('[data-timeline-event]');
+        if (marker) { this._playTimelineEvent(marker.dataset.timelineEvent); return; }
+        if (e.detail === 0) return;
+        const rect = ruler.getBoundingClientRect();
+        this._seekTimeline(this._timelineTime + (e.clientX - rect.left - rect.width / 2) / this._timelineScale);
+      });
+      ruler.addEventListener('keydown', e => {
+        if (e.target !== ruler || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+        e.preventDefault(); e.stopPropagation();
+        this._seekTimeline(this._timelineTime + (e.key === 'ArrowRight' ? 30 : -30));
+      });
+      root.querySelector('[data-timeline-live]').onclick = () => this._openLivePlayer(this._detailCamId);
+      root.querySelector('[data-timeline-latest]').onclick = () => {
+        if (this._events[0]) this._playTimelineEvent(this._events[0].id);
+      };
+      root.querySelector('[data-timeline-newer]').onclick = () => this._stepTimeline(1);
+      root.querySelector('[data-timeline-older]').onclick = () => this._stepTimeline(-1);
+    }
+    this._paintTimeline();
+  }
+
+  _paintTimeline() {
+    const root = this.shadowRoot.getElementById('camera-timeline');
+    if (!root || !this._detailCamId) return;
+    const track = root.querySelector('.timeline-track');
+    if (!track) return;
+    const time = this._timelineTime;
+    const scale = this._timelineScale;
+    const radius = 1200 / scale;
+    const min = Math.max(this._historyStart(), time - radius);
+    const max = Math.min(Date.now() / 1000, time + radius);
+    const ticks = [];
+    const step = scale === 4 ? 30 : 300;
+    for (let t = Math.ceil(min / step) * step; t <= max; t += step) {
+      for (let n = 1; n < 5; n++) {
+        const x = t - n * step / 5;
+        ticks.push(`<span class="timeline-minor" style="left:calc(50% + ${(x - time) * scale}px)"></span>`);
+      }
+      const label = new Date(t * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: scale === 4 ? '2-digit' : undefined });
+      ticks.push(`<span class="timeline-tick" style="left:calc(50% + ${(t - time) * scale}px)">${esc(label)}</span>`);
+    }
+    const events = this._events.filter(ev => ev.camera === this._detailCamId);
+    const markers = events.filter(ev => ev.start_time <= max && (ev.end_time || ev.start_time) >= min).map(ev => {
+      const left = (ev.start_time - time) * scale;
+      const width = Math.max(12, ((ev.end_time || ev.start_time) - ev.start_time) * scale);
+      const label = `${titleCase(ev.label)} · ${new Date(ev.start_time * 1000).toLocaleTimeString()}`;
+      return `<button class="timeline-marker" aria-current="${ev.id === this._modalEventId}" data-timeline-event="${esc(ev.id)}" title="${esc(label)}" aria-label="${esc(label)}" style="left:calc(50% + ${left}px);width:${width}px"></button>`;
+    });
+    track.innerHTML = ticks.join('') + markers.join('');
+    const active = events.find(ev => ev.start_time <= time && time <= (ev.end_time || ev.start_time));
+    const stamp = new Date(time * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' });
+    const current = events.findIndex(ev => ev.id === this._modalEventId);
+    const live = this._liveCamId && !this._timelineDragging;
+    const summary = !events.length ? 'No events in the last 24 hours'
+      : live ? 'Latest event · ' + formatRelative(events[0].start_time)
+      : stamp + ' · ' + (active ? titleCase(active.label) : 'No recording');
+    root.querySelector('.timeline-status').textContent = this._historyLoading && !events.length
+      ? 'Loading events…' : this._historyError || summary;
+    const ruler = root.querySelector('.timeline-ruler');
+    ruler.setAttribute('aria-valuemin', String(Math.floor(this._historyStart())));
+    ruler.setAttribute('aria-valuemax', String(Math.floor(Date.now()/1000)));
+    ruler.setAttribute('aria-valuenow', String(Math.floor(time)));
+    ruler.setAttribute('aria-valuetext', stamp);
+    root.querySelector('[data-timeline-newer]').disabled = current >= 0 ? current === 0 : !events.some(ev => ev.start_time > time);
+    root.querySelector('[data-timeline-older]').disabled = current >= 0 ? current === events.length-1 : !events.some(ev => ev.start_time < time);
+    root.querySelector('[data-timeline-latest]').disabled = !events.length;
+    root.querySelector('[data-timeline-live]').hidden = !!this._liveCamId;
+    const badge = this.shadowRoot.querySelector('[data-role="detail-kind"]');
+    const kind = this.shadowRoot.querySelector('#player-root .player-kind');
+    badge.textContent = kind?.textContent || 'NO EVENT';
+    badge.className = kind?.className || 'player-kind is-still';
+  }
+
+  _historyStart() {
+    return Math.min(Date.now()/1000 - 86400, this._events.at(-1)?.start_time ?? Infinity);
+  }
+
+  _seekTimeline(time) {
+    this._timelineTime = Math.min(Date.now() / 1000, Math.max(this._historyStart(), time));
+    const ev = this._events.find(e => e.camera === this._detailCamId && e.start_time <= this._timelineTime && this._timelineTime <= (e.end_time || e.start_time));
+    if (ev) this._playTimelineEvent(ev.id, this._timelineTime - ev.start_time);
+    else {
+      this._closePlayer();
+      const slot = this.shadowRoot.getElementById('player-root');
+      slot.innerHTML = '<div class="timeline-gap">No event recording at this time</div>';
+    }
+    this._paintTimeline();
+  }
+
+  _playTimelineEvent(id, offset = 0) {
+    const ev = this._events.find(e => e.id === id);
+    if (!ev) return;
+    this._timelineTime = ev.start_time + offset;
+    const video = this.shadowRoot.querySelector('#player-root video');
+    if (this._modalEventId === id && video && Number.isFinite(video.duration)) {
+      video.currentTime = Math.min(offset, video.duration);
+      this._paintTimeline();
+      return;
+    }
+    this._pendingSeek = offset;
+    this._openEventPlayer(id);
+    this._paintTimeline();
+  }
+
+  _stepTimeline(direction) {
+    const events = this._events.filter(e => e.camera === this._detailCamId);
+    const current = events.find(e => e.id === this._modalEventId);
+    if (current) {
+      const idx = events.indexOf(current);
+      const next = events[idx - direction];
+      if (next) this._playTimelineEvent(next.id);
+      return;
+    }
+    const next = direction > 0 ? events.filter(e => e.start_time > this._timelineTime).sort((a,b) => a.start_time - b.start_time)[0]
+      : events.filter(e => e.start_time < this._timelineTime - 1).sort((a,b) => b.start_time - a.start_time)[0];
+    if (next) this._playTimelineEvent(next.id);
   }
 
   _openEventPlayer(eventId) {
@@ -326,6 +581,7 @@ class CamerasDashboardCard extends HTMLElement {
     this._modalEventId = eventId;
     this._modalMode = ev.has_clip === false ? 'snapshot' : 'video';
     this._renderEventPlayer();
+    this._paintTimeline();
   }
 
   _openLivePlayer(camId) {
@@ -336,6 +592,11 @@ class CamerasDashboardCard extends HTMLElement {
     this._modalEventId = null;
     this._liveCamId = camId;
     this._renderLivePlayer();
+    if (this._detailCamId) {
+      this._timelineTime = Date.now() / 1000;
+      this._pendingSeek = null;
+      this._paintTimeline();
+    }
   }
 
   _closePlayer() {
@@ -360,6 +621,7 @@ class CamerasDashboardCard extends HTMLElement {
   }
 
   _stepModal(delta) {
+    if (this._detailCamId) return this._stepTimeline(delta);
     const idx = this._events.findIndex((e) => e.id === this._modalEventId);
     if (idx === -1) return;
     const next = this._events[idx + delta];
@@ -785,6 +1047,55 @@ class CamerasDashboardCard extends HTMLElement {
           gap: 8px;
           align-items: center;
         }
+        .camera-detail .topbar, .camera-detail #main { display: none; }
+        #detail-head[hidden], #camera-timeline[hidden] { display: none; }
+        #detail-head, .timeline-head, .timeline-nav {
+          display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+        }
+        #detail-head { margin-bottom: 12px; }
+        #detail-head strong { font-size: 1.3rem; }
+        .camera-detail .player-head, .camera-detail .player-bar [data-action="go-live"],
+        .camera-detail .player-bar .event-nav, .camera-detail [data-action="close"],
+        .camera-detail [data-action="close-2"], .camera-detail [data-action="events"] { display: none; }
+        .camera-detail .inline-player { margin-bottom: 8px; }
+        .wrap.camera-detail { display: flex; flex-direction: column; }
+        .camera-detail #player-root, .camera-detail .inline-player { display: contents; }
+        .camera-detail #detail-head { order: 0; }
+        .camera-detail .player-media, .camera-detail .timeline-gap { order: 1; }
+        .camera-detail #camera-timeline { order: 2; margin-top: 8px; }
+        .camera-detail .seek-controls { order: 3; }
+        .camera-detail .player-bar { order: 4; }
+        .camera-detail .player-media { max-height: 65vh; }
+        .camera-detail .player-bar { padding: 6px 10px; }
+        #camera-timeline {
+          border: 1px solid var(--divider-color, #555); border-radius: 14px;
+          padding: 12px; overflow: hidden; background: var(--card-background-color);
+        }
+        .timeline-head, .timeline-nav { justify-content: space-between; }
+        .timeline-head .timeline-nav { justify-content: flex-end; }
+        .timeline-ruler {
+          position: relative; overflow: hidden; height: 88px; margin: 12px 0 6px;
+          background: var(--secondary-background-color, #252525);
+          border-radius: 10px; touch-action: none; cursor: grab; user-select: none;
+        }
+        .timeline-ruler:active { cursor: grabbing; }
+        .timeline-track { position: absolute; inset: 0; }
+        .timeline-tick {
+          position: absolute; top: 7px; transform: translateX(-50%);
+          font-size: .72rem; white-space: nowrap; color: var(--secondary-text-color);
+          padding-bottom: 12px; border-bottom: 1px solid var(--divider-color, #777);
+        }
+        .timeline-marker {
+          position: absolute; top: 43px; height: 28px; border: 0; border-radius: 5px;
+          background: #38bdf8; cursor: pointer; min-width: 12px;
+        }
+        .timeline-playhead {
+          position: absolute; top: 0; bottom: 0; left: 50%; width: 2px;
+          background: #f59e0b; pointer-events: none;
+        }
+        .timeline-status { font-size: .85rem; color: var(--secondary-text-color); margin: 6px 0 12px; }
+        .timeline-gap { padding: 32px 16px; text-align: center; color: var(--secondary-text-color); }
+        .timeline-nav .btn, .timeline-head .btn { min-height: 40px; }
         .seek-controls {
           display: flex;
           align-items: center;
@@ -837,6 +1148,52 @@ class CamerasDashboardCard extends HTMLElement {
           .events-grid { grid-template-columns: 1fr; }
           .filter-label { width: auto; min-width: 48px; }
         }
+        .wrap.camera-detail {
+          --ink: var(--primary-text-color, #182434);
+          --muted: var(--secondary-text-color, #617184);
+          --surface: var(--card-background-color, #fff);
+          --line: var(--divider-color, #dfe6eb);
+          max-width: 1000px; padding: 0 0 18px; background: var(--surface);
+          font-variant-numeric: tabular-nums;
+        }
+        .camera-detail #detail-head {
+          display:grid; grid-template-columns: 1fr auto 1fr; padding: 8px 12px; margin: 0; gap: 4px;
+        }
+        .camera-detail #detail-head strong { font-size: 1.04rem; text-align:center; }
+        .camera-detail [data-detail-back] { justify-self:start; padding: 0 5px; min-height:42px; }
+        .camera-detail [data-role=detail-kind] { justify-self:end; font-size:.65rem; }
+        .camera-detail [hidden] { display:none !important; }
+        .camera-detail .btn { background:none; border:0; color:var(--ink); font-weight:600; min-height:42px; }
+        .camera-detail .btn:disabled { opacity:.38; cursor:default; }
+        .camera-detail .btn:hover:not(:disabled) { background:var(--secondary-background-color,#edf3f6); }
+        .camera-detail .timeline-gap {
+          display:grid; place-items:center; color:#dbe5ed; background:#121c27;
+          aspect-ratio:16/9; width:100%; max-height:65vh;
+        }
+        .camera-detail #camera-timeline { border:0; margin:0; border-radius:0; padding: 0; }
+        .camera-detail .timeline-head { padding: 4px 12px; gap:4px; }
+        .camera-detail .timeline-head strong { font-size:.88rem; }
+        .camera-detail .timeline-head .timeline-nav { gap:0; }
+        .camera-detail [data-timeline-live] { color:#fff; background:#b91c1c; padding:6px 12px; min-height:34px; border-radius:18px; }
+        .camera-detail [data-timeline-live]:hover:not(:disabled) { background:#991b1b; }
+        .camera-detail .timeline-ruler { margin:0; border-radius:0; height:100px; background:color-mix(in srgb,var(--ink) 6%,var(--surface)); }
+        .camera-detail .timeline-track { background:linear-gradient(var(--line),var(--line)) 0 47px/100% 1px no-repeat; }
+        .camera-detail .timeline-tick { top:10px; border:0; font-size:.76rem; }
+        .timeline-tick::after { content:'';position:absolute; top:22px; height:16px; left:50%; border-left:1px solid var(--muted); }
+        .timeline-minor { position:absolute;top:40px;height:8px;border-left:1px solid var(--muted);opacity:.55; }
+        .camera-detail .timeline-marker { top:54px; height:32px; background:#0d9488; padding:0; border-radius:4px; }
+        .timeline-marker[aria-current=true] { outline:2px solid var(--ink); outline-offset:2px; }
+        .camera-detail .timeline-playhead { background:#f47732; }
+        .timeline-playhead::before { content:''; position:absolute;top:0;left:-5px;border:6px solid transparent;border-top:9px solid #f47732; }
+        .camera-detail .timeline-status { text-align:center; margin:12px 6px 2px; color:var(--ink); font-size:.88rem; }
+        .camera-detail .timeline-status + .timeline-nav { padding: 0 8px 4px; }
+        .camera-detail .seek-controls, .camera-detail .player-bar { border-top:1px solid var(--line); }
+        .camera-detail .player-group { width:100%; justify-content:space-evenly; gap:2px; }
+        .camera-detail .player-group .btn { padding:6px 4px; font-size:.78rem; display:inline-flex; align-items:center; }
+        .camera-detail .player-group [data-action="events"], .camera-detail .player-bar:has([data-action="more-info"]) { display:none; }
+        .camera-detail:has([data-role="live-slot"] img) .player-bar:has([data-action="more-info"]) { display:flex; }
+        .camera-detail .player-group .primary { color:#0d9488; }
+        @media(max-width:360px){.camera-detail #detail-head {padding:5px;} .camera-detail .timeline-head strong{font-size:.78rem;}}
       </style>
       <div class="wrap">
         <div class="topbar">
@@ -852,12 +1209,19 @@ class CamerasDashboardCard extends HTMLElement {
             <button class="pill-btn" id="refresh-btn" title="Refresh events">↻ Refresh</button>
           </div>
         </div>
+        <div id="detail-head" hidden>
+          <button class="btn" data-detail-back aria-label="Back to cameras">← Cameras</button>
+          <strong data-role="detail-name"></strong>
+          <span class="player-kind" data-role="detail-kind">LIVE</span>
+        </div>
         <div id="player-root"></div>
+        <div id="camera-timeline" hidden></div>
         <div id="main"></div>
       </div>
     `;
 
     this.shadowRoot.getElementById('tab-live').addEventListener('click', () => this._switchTab('live'));
+    this.shadowRoot.querySelector('[data-detail-back]').onclick = () => this._backToGrid();
     this.shadowRoot.getElementById('tab-events').addEventListener('click', () => this._switchTab('events'));
     this.shadowRoot.getElementById('alerts-btn').addEventListener('click', () => this._toggleAlerts());
     this.shadowRoot.getElementById('refresh-btn').addEventListener('click', () => {
@@ -937,7 +1301,7 @@ class CamerasDashboardCard extends HTMLElement {
 
   _renderMain() {
     const main = this.shadowRoot?.getElementById('main');
-    if (!main || !this.config) return;
+    if (!main || !this.config || this._detailCamId) return;
 
     if (this._tab === 'live') {
       this._renderLiveView(main);
@@ -972,8 +1336,8 @@ class CamerasDashboardCard extends HTMLElement {
                 <div class="cam-sub" id="last-${esc(cam.id)}">${esc(lastText)}</div>
               </div>
               <div class="cam-btns">
-                <button class="btn primary" data-live-cam="${esc(cam.id)}">Watch Live</button>
-                <button class="btn" data-events-cam="${esc(cam.id)}">Events</button>
+                <button class="btn primary" data-live-cam="${esc(cam.id)}">Open camera</button>
+
               </div>
             </div>
           </div>
@@ -984,7 +1348,7 @@ class CamerasDashboardCard extends HTMLElement {
     main.innerHTML = `<div class="cam-grid">${cardsHtml}</div>`;
 
     main.querySelectorAll('[data-live-cam]').forEach((el) => {
-      el.addEventListener('click', () => this._openLivePlayer(el.dataset.liveCam));
+      el.addEventListener('click', e => { e.stopPropagation(); this._openCameraDetail(el.dataset.liveCam); });
     });
     main.querySelectorAll('[data-events-cam]').forEach((el) => {
       el.addEventListener('click', (e) => {
@@ -1105,7 +1469,10 @@ class CamerasDashboardCard extends HTMLElement {
     });
     main.querySelectorAll('[data-ev-id]').forEach((card) => {
       if (card.dataset.evId === this._modalEventId) card.setAttribute('aria-current', 'true');
-      card.addEventListener('click', () => this._openEventPlayer(card.dataset.evId));
+      card.addEventListener('click', () => {
+        const selected = this._events.find(e => e.id === card.dataset.evId);
+        if (selected) this._openCameraDetail(selected.camera, selected);
+      });
     });
   }
 
@@ -1276,6 +1643,22 @@ class CamerasDashboardCard extends HTMLElement {
       video.addEventListener('loadedmetadata', sync);
       video.addEventListener('durationchange', sync);
       video.addEventListener('timeupdate', sync);
+      if (this._detailCamId) {
+        const offset = this._pendingSeek || 0;
+        this._pendingSeek = null;
+        video.addEventListener('loadedmetadata', () => {
+          if (offset && Number.isFinite(video.duration)) video.currentTime = Math.min(offset, video.duration);
+        }, { once: true });
+        let lastSecond = -1;
+        video.addEventListener('timeupdate', () => {
+          if (this._timelineDragging || this._modalEventId !== ev.id) return;
+          const second = Math.floor(video.currentTime);
+          if (second === lastSecond) return;
+          lastSecond = second;
+          this._timelineTime = ev.start_time + video.currentTime;
+          this._paintTimeline();
+        });
+      }
       range.addEventListener('input', () => seek(Number(range.value)));
       controls.querySelector('[data-action="back5"]').addEventListener('click', () => seek(video.currentTime - 5));
       controls.querySelector('[data-action="forward5"]').addEventListener('click', () => seek(video.currentTime + 5));
@@ -1301,7 +1684,8 @@ class CamerasDashboardCard extends HTMLElement {
     playerRoot.querySelector('[data-action="prev"]')?.addEventListener('click', () => this._stepModal(-1));
     playerRoot.querySelector('[data-action="next"]')?.addEventListener('click', () => this._stepModal(1));
     playerRoot.querySelector('[data-action="go-live"]')?.addEventListener('click', () => this._openLivePlayer(ev.camera));
-    playerRoot.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+    if (this._detailCamId) this._paintTimeline();
+    else playerRoot.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
   }
 
   _renderLivePlayer() {
@@ -1359,7 +1743,7 @@ class CamerasDashboardCard extends HTMLElement {
       this._openCameraEvents(id);
     });
     playerRoot.querySelector('[data-action="more-info"]')?.addEventListener('click', () => {
-      this._closePlayer();
+      if (!this._detailCamId) this._closePlayer();
       this.dispatchEvent(
         new CustomEvent('hass-more-info', {
           bubbles: true,
@@ -1368,7 +1752,8 @@ class CamerasDashboardCard extends HTMLElement {
         })
       );
     });
-    playerRoot.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+    if (this._detailCamId) this._paintTimeline();
+    else playerRoot.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
   }
 }
 
