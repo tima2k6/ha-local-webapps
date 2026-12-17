@@ -7,6 +7,7 @@
 // /local/cameras-dashboard-card.js?v=N (bump N in HA Dashboard Resources after edits).
 
 const DEFAULT_CAMERAS = [
+  { id: 'ring_front_door', entity: 'camera.ring_front_door', name: 'Front Door', onDemand: true },
   { id: 'driveway_cam', entity: 'camera.driveway_cam', name: 'Driveway' },
   { id: 'front_yard_cam', entity: 'camera.front_yard_cam', name: 'Front Yard' },
   { id: 'backyard_cam', entity: 'camera.backyard_cam', name: 'Backyard' },
@@ -16,6 +17,8 @@ const DEFAULT_CAMERAS = [
 
 const LABEL_OPTIONS = [
   { id: 'all', name: 'All' },
+  { id: 'ring_motion', name: 'Ring Motion' },
+  { id: 'doorbell', name: 'Doorbell' },
   { id: 'person', name: 'Person' },
   { id: 'car', name: 'Car' },
   { id: 'dog', name: 'Dog' },
@@ -1400,10 +1403,11 @@ class CamerasDashboardCard extends HTMLElement {
         if (typeof window.loadCardHelpers === 'function') {
           const helpers = await window.loadCardHelpers();
           const camera = this.config.cameras.find(c => {
+            if (c.onDemand) return false;
             const state = this._hass?.states?.[c.entity]?.state;
             return state && !['off', 'unknown', 'unavailable'].includes(state);
           });
-          const entity = camera?.entity || this.config.cameras[0]?.entity;
+          const entity = camera?.entity || this.config.cameras.find(c => !c.onDemand)?.entity;
           if (entity) helpers.createCardElement({ type: 'picture-entity', entity, camera_view: 'live' });
         }
         await customElements.whenDefined('ha-camera-stream');
@@ -1430,6 +1434,7 @@ class CamerasDashboardCard extends HTMLElement {
     if (active && customElements.get('ha-camera-stream')) {
       for (const slot of this.shadowRoot.querySelectorAll('.grid-stream-slot')) {
         const id = slot.dataset.gridCamera;
+        if (this._camMap[id]?.onDemand) continue;
         const state = this._hass?.states?.[this._camMap?.[id]?.entity];
         if (!this._gridVisible.has(id) || this._gridStreams.has(id) || !state || ['off', 'unknown', 'unavailable'].includes(state.state)) continue;
         const element = document.createElement('ha-camera-stream');
@@ -1594,7 +1599,7 @@ class CamerasDashboardCard extends HTMLElement {
       this._observeGridStreams();
       return;
     }
-    const cardsHtml = this.config.cameras
+    const cardsHtml = this.config.cameras.filter(cam => !cam.onDemand)
       .map((cam) => {
         const st = this._hass?.states?.[cam.entity];
         const online = st && st.state !== 'unavailable' && st.state !== 'unknown' && st.state !== 'off';
